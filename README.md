@@ -606,6 +606,12 @@ noema integrate ohmypi install --scope user \
   --url https://memory.example.com/mcp \
   --bearer-token-env NOEMA_MCP_KEY
 
+# Point OMP at the everyday agent surface instead of the full interface
+noema integrate ohmypi install --scope user \
+  --transport http \
+  --url https://memory.example.com/mcp/agent \
+  --bearer-token-env NOEMA_MCP_KEY
+
 # Inspect OMP's generated fragments or installed configuration
 noema integrate ohmypi print --scope user
 noema integrate ohmypi status --scope user --check
@@ -663,7 +669,11 @@ server's Cortex selection. Verify that destination before authoring memories.
 Capture profiles limit the Noema server's tools; they do not disable other
 client tools or provide a workspace access-control boundary.
 A named `noema` entry that is not recognizably a Noema MCP endpoint is
-reported as a conflict. Drifted managed components require `--force`.
+reported as a conflict. Drifted managed components require `--force`, except
+Oh My Pi managed MCP role-URL retargets, which apply without `--force` so a
+URL-only change does not depend on overwriting a customized bootstrap rule.
+Oh My Pi still requires `--force` to replace a conflict MCP entry or a
+customized `rules/noema.md`.
 
 Oh My Pi user scope installs `~/.omp/agent/mcp.json` and
 `~/.omp/agent/rules/noema.md`; project scope installs `.omp/mcp.json` and
@@ -759,6 +769,11 @@ explicit tool allowlists for both discovery and execution; they share the existi
 authentication and are not separate authorization roles. Existing clients and
 federation peers can keep using `/mcp`. See [MCP tool endpoints](docs/mcp-endpoints.md)
 for exact tool sets and configuration.
+
+`noema integrate <client> install --transport http --url ...` accepts these role
+paths; `/mcp` is the full compatibility surface, not the only valid integrate URL.
+For stdio, `--role agent|maintainer|curator|federation|full` sets
+`NOEMA_MCP_TOOL_PROFILE` (default `full`, left unset).
 
 For **stdio** servers, `NOEMA_MCP_TOOL_PROFILE` accepts `full` (the default),
 `agent`, `maintainer`, `curator`, or `federation`. The existing bounded profiles

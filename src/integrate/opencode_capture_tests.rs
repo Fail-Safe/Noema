@@ -16,6 +16,7 @@ fn capture_request(root: &Path) -> Request {
             transport: Transport::Stdio,
             url: None,
             bearer_token_env: None,
+            role: None,
         },
         prefetch: PrefetchInstall::Disabled,
     }
