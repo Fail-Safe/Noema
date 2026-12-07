@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "noema"
-version = "0.24.2"
+version = "0.24.3"
 dependencies = [
  "anyhow",
  "assert_cmd",
