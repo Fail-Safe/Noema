@@ -11,6 +11,17 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 const BOOTSTRAP: &str = "[mem-bootstrap-v2]: call Noema recall_context at startup with task-relevant queries, include_preferences=true, record_usage=false, and no known revision. Retain preferences_revision alongside the returned preference bodies. On later recall_context calls, send known_preferences_revision only while those bodies remain available in the same model context. preferences_unchanged=true means retain the previous preference view; preferences_unchanged=false with a revision means replace it, including an empty array. Task searches still run. Omit the revision after a new session, compaction/context loss, a cortex or server change, or a body-limit change unless the matching view has explicitly been restored. Application memory alone is insufficient. If a server returns no revision, use its full response and do not reuse an older token. If recall_context is unavailable, call get_instructions and follow its startup policy. Surface tool failures explicitly.";
+
+/// Oh My Pi prefixes MCP tools as `mcp__{server}_{tool}`, so the bootstrap rule
+/// must name `mcp__noema_recall_context` / `mcp__noema_get_instructions`. The
+/// trailing note keeps small local models from probing tools or reaching for a
+/// built-in such as `manage_skill` during bootstrap.
+const OHMYPI_BOOTSTRAP: &str = "[mem-bootstrap-v2]: call mcp__noema_recall_context at startup with task-relevant queries, include_preferences=true, record_usage=false, and no known revision. Retain preferences_revision alongside the returned preference bodies. On later mcp__noema_recall_context calls, send known_preferences_revision only while those bodies remain available in the same model context. preferences_unchanged=true means retain the previous preference view; preferences_unchanged=false with a revision means replace it, including an empty array. Task searches still run. Omit the revision after a new session, compaction/context loss, a cortex or server change, or a body-limit change unless the matching view has explicitly been restored. Application memory alone is insufficient. If a server returns no revision, use its full response and do not reuse an older token. If mcp__noema_recall_context is unavailable, call mcp__noema_get_instructions and follow its startup policy. Surface tool failures explicitly. Do not probe tools and do not call manage_skill for bootstrap.";
+
+/// The Oh My Pi rule shipped before tool names were prefixed for Oh My Pi.
+/// Existing installs carry this exact text; it is recognized as stock so an
+/// upgrade rewrites it in place instead of reporting drift.
+const LEGACY_OHMYPI_RULE: &str = "---\ndescription: Load Noema memory policy for every Oh My Pi agent session\nalwaysApply: true\n---\n\n[mem-bootstrap-v2]: call Noema recall_context at startup with task-relevant queries, include_preferences=true, record_usage=false, and no known revision. Retain preferences_revision alongside the returned preference bodies. On later recall_context calls, send known_preferences_revision only while those bodies remain available in the same model context. preferences_unchanged=true means retain the previous preference view; preferences_unchanged=false with a revision means replace it, including an empty array. Task searches still run. Omit the revision after a new session, compaction/context loss, a cortex or server change, or a body-limit change unless the matching view has explicitly been restored. Application memory alone is insufficient. If a server returns no revision, use its full response and do not reuse an older token. If recall_context is unavailable, call get_instructions and follow its startup policy. Surface tool failures explicitly.\n";
 const CODEX_START: &str = "# >>> noema integrate codex v1";
 const CODEX_END: &str = "# <<< noema integrate codex v1";
 const CODEX_CONTINUITY_PROFILE_MARKER: &str = "noema-managed-codex-continuity-v1";
@@ -116,6 +127,71 @@ impl Transport {
             Self::Stdio => "stdio",
             Self::Http => "http",
         }
+    }
+}
+
+/// MCP tool surface selection. HTTP clients pick a role endpoint path; stdio
+/// clients pick the same surface through `NOEMA_MCP_TOOL_PROFILE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Everyday agent memory work.
+    Agent,
+    /// Agent tools plus diagnosis and maintenance.
+    Maintainer,
+    /// Agent tools plus deliberate memory consolidation.
+    Curator,
+    /// Cortex identity and event exchange.
+    Federation,
+    /// Complete interface, including tools added in future versions.
+    Full,
+}
+
+impl Role {
+    pub const ALL: [Self; 5] = [
+        Self::Agent,
+        Self::Maintainer,
+        Self::Curator,
+        Self::Federation,
+        Self::Full,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Maintainer => "maintainer",
+            Self::Curator => "curator",
+            Self::Federation => "federation",
+            Self::Full => "full",
+        }
+    }
+
+    /// HTTP endpoint path for this role. `/mcp` is the full interface.
+    pub fn endpoint(self) -> &'static str {
+        match self {
+            Self::Full => "/mcp",
+            Self::Agent => "/mcp/agent",
+            Self::Maintainer => "/mcp/maintainer",
+            Self::Curator => "/mcp/curator",
+            Self::Federation => "/mcp/federation",
+        }
+    }
+
+    /// Resolve a URL path to a role. Only the exact documented paths match;
+    /// a bare host with no path (`""` or `"/"`) is not a valid role endpoint.
+    pub fn from_endpoint(path: &str) -> Option<Self> {
+        let path = path.trim_end_matches('/');
+        Self::ALL.into_iter().find(|role| role.endpoint() == path)
+    }
+
+    /// The full compatibility surface, used when no role is selected.
+    pub fn full() -> Self {
+        Self::Full
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
     }
 }
 
@@ -290,10 +366,15 @@ pub struct ConnectionSpec {
     pub transport: Transport,
     pub url: Option<String>,
     pub bearer_token_env: Option<String>,
+    /// Tool surface selection. `None` means the caller did not choose a role;
+    /// the effective role is then derived from the URL (HTTP) or defaults to
+    /// the full surface (stdio). HTTP writes the matching endpoint path; stdio
+    /// writes `NOEMA_MCP_TOOL_PROFILE` into the generated server entry.
+    pub role: Option<Role>,
 }
 
 impl ConnectionSpec {
-    fn validate(&self) -> Result<()> {
+    fn validate(&mut self) -> Result<()> {
         match self.transport {
             Transport::Stdio => {
                 if self.url.is_some() {
@@ -304,17 +385,7 @@ impl ConnectionSpec {
                 }
             }
             Transport::Http => {
-                let url = self
-                    .url
-                    .as_deref()
-                    .context("--transport http requires --url")?;
-                let parsed = reqwest::Url::parse(url).context("parsing integration URL")?;
-                if !matches!(parsed.scheme(), "http" | "https") {
-                    bail!("integration URL must use http or https");
-                }
-                if parsed.path() != "/mcp" {
-                    bail!("integration URL path must be /mcp");
-                }
+                self.reconcile_http_role()?;
             }
         }
         if let Some(name) = &self.bearer_token_env
@@ -323,6 +394,69 @@ impl ConnectionSpec {
             bail!("invalid bearer-token environment variable {name:?}");
         }
         Ok(())
+    }
+
+    /// Normalize the HTTP URL against the selected role.
+    ///
+    /// The role is authoritative: when both `--role` and `--url` are given they
+    /// must agree, otherwise the command fails instead of silently picking one.
+    /// `--url` is required and its path must be one of the documented role
+    /// endpoints; `--role` alone cannot derive a URL because the host is part
+    /// of the URL. The URL is then rewritten to the canonical role path, so a
+    /// trailing slash, query string, fragment, or `user:pass@` userinfo is
+    /// never written through as typed.
+    fn reconcile_http_role(&mut self) -> Result<()> {
+        let url = self
+            .url
+            .as_deref()
+            .context("--transport http requires --url")?;
+        let mut parsed = reqwest::Url::parse(url).context("parsing integration URL")?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            bail!("integration URL must use http or https");
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            bail!("integration URL must not embed credentials; use --bearer-token-env");
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            bail!("integration URL must not carry a query string or fragment");
+        }
+        let url_role = match Role::from_endpoint(parsed.path()) {
+            Some(role) => role,
+            None => bail!(
+                "integration URL path must be one of {}, not {:?}",
+                Role::ALL
+                    .iter()
+                    .map(|role| role.endpoint())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                parsed.path()
+            ),
+        };
+        if let Some(role) = self.role
+            && role != url_role
+        {
+            bail!(
+                "--role {role} contradicts the URL path {} ({url_role}); pass a matching --url or drop --role",
+                url_role.endpoint()
+            );
+        }
+        // The role is authoritative for the written path.
+        let role = self.role.unwrap_or(url_role);
+        parsed.set_path(role.endpoint());
+        self.role = Some(role);
+        self.url = Some(parsed.as_str().to_owned());
+        Ok(())
+    }
+
+    /// The effective role: the explicit choice, else the URL path, else full.
+    pub fn effective_role(&self) -> Role {
+        self.role.unwrap_or_else(|| {
+            self.url
+                .as_deref()
+                .and_then(|url| reqwest::Url::parse(url).ok())
+                .and_then(|url| Role::from_endpoint(url.path()))
+                .unwrap_or_else(Role::full)
+        })
     }
 }
 
@@ -348,6 +482,7 @@ impl PrefetchInstall {
 }
 
 impl Request {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_environment(
         client: Client,
         scope: Scope,
@@ -355,9 +490,10 @@ impl Request {
         transport: Transport,
         url: Option<String>,
         bearer_token_env: Option<String>,
+        role: Option<Role>,
         prefetch: PrefetchInstall,
     ) -> Result<Self> {
-        let request = Self {
+        let mut request = Self {
             target: Target::from_environment(client, scope)?,
             connection: ConnectionSpec {
                 cortex,
@@ -365,10 +501,22 @@ impl Request {
                 transport,
                 url,
                 bearer_token_env,
+                role,
             },
             prefetch,
         };
         request.connection.validate()?;
+        // Codex stdio builds its TOML table directly and does not wire a tool
+        // profile, so an explicit non-full --role there would be silently
+        // ignored. Reject it instead of pretending to apply it.
+        if client == Client::Codex
+            && transport == Transport::Stdio
+            && matches!(role, Some(role) if role != Role::Full)
+        {
+            bail!(
+                "--role is not supported for Codex over stdio; use --transport http with a role endpoint URL"
+            );
+        }
         Ok(request)
     }
 }
@@ -387,6 +535,9 @@ pub enum State {
     WouldInstall,
     WouldReplace,
     WouldRemove,
+    /// A component the installer intentionally left alone because the user
+    /// customized it. The rest of the install still proceeds.
+    Preserved,
 }
 
 impl State {
@@ -404,13 +555,19 @@ impl State {
             Self::WouldInstall => "would install",
             Self::WouldReplace => "would replace",
             Self::WouldRemove => "would remove",
+            Self::Preserved => "preserved (customized)",
         }
     }
 
     pub fn healthy(self) -> bool {
         matches!(
             self,
-            Self::Configured | Self::UpToDate | Self::Unchanged | Self::Installed | Self::Replaced
+            Self::Configured
+                | Self::UpToDate
+                | Self::Unchanged
+                | Self::Installed
+                | Self::Replaced
+                | Self::Preserved
         )
     }
 
@@ -1056,7 +1213,7 @@ fn ohmypi_status(target: &Target) -> Result<Report> {
     let mcp_path = target.ohmypi_mcp_config();
     let (mcp, transport) = inspect_json_mcp(&mcp_path, &["mcpServers"], "noema")?;
     let rule_path = target.ohmypi_rule();
-    let rule = inspect_managed_file(&rule_path, ohmypi_rule_source().as_bytes(), false)?;
+    let rule = inspect_ohmypi_rule(&rule_path)?;
     Ok(report(
         target,
         vec![
@@ -1067,30 +1224,78 @@ fn ohmypi_status(target: &Target) -> Result<Report> {
 }
 
 fn ohmypi_install(request: &Request, check: bool, force: bool) -> Result<Report> {
-    if !check {
-        let preview = ohmypi_install(request, true, force)?;
-        if preview.refused() {
-            return Ok(preview);
-        }
-    }
     let mcp_path = request.target.ohmypi_mcp_config();
-    let mcp = install_json_member(
+    let rule_path = request.target.ohmypi_rule();
+    let expected = mcp_value(request, Client::OhMyPi)?;
+
+    // Decide every component before writing anything.
+    //
+    // - Conflict (unrecognized `noema` MCP entry): hard refusal without
+    //   `--force`; nothing is written.
+    // - Managed MCP drift (recognizable Noema entry, different URL/config):
+    //   update without `--force`. The install command is the explicit request
+    //   for that connection, and elevating to `--force` just to retarget a
+    //   role URL would also overwrite a customized bootstrap rule.
+    // - Customized bootstrap rule: preserved unless `--force` is set. Stock
+    //   and legacy stock rules upgrade in place without `--force`.
+    let mcp_preview = install_json_member(
         &mcp_path,
         &["mcpServers"],
         "noema",
-        &mcp_value(request, Client::OhMyPi)?,
+        &expected,
         is_noema_mcp,
-        check,
+        true,
         force,
     )?;
-    let rule_path = request.target.ohmypi_rule();
-    let rule = install_managed_file(
-        &rule_path,
-        ohmypi_rule_source().as_bytes(),
-        false,
-        check,
-        force,
-    )?;
+    // Promote managed drift to a replace so role-URL retargets do not depend
+    // on the caller's `--force` (which remains reserved for conflicts and
+    // customized-rule overwrite).
+    let (mcp_preview, mcp_force) = if mcp_preview == State::Drift {
+        (
+            install_json_member(
+                &mcp_path,
+                &["mcpServers"],
+                "noema",
+                &expected,
+                is_noema_mcp,
+                true,
+                true,
+            )?,
+            true,
+        )
+    } else {
+        (mcp_preview, force)
+    };
+    if mcp_preview.refused() {
+        let rule_state = inspect_ohmypi_rule(&rule_path)?;
+        return Ok(report(
+            &request.target,
+            vec![
+                (
+                    "mcp",
+                    mcp_path,
+                    mcp_preview,
+                    Some(request.connection.transport),
+                ),
+                ("bootstrap rule", rule_path, rule_state, None),
+            ],
+        ));
+    }
+
+    let mcp = if check {
+        mcp_preview
+    } else {
+        install_json_member(
+            &mcp_path,
+            &["mcpServers"],
+            "noema",
+            &expected,
+            is_noema_mcp,
+            false,
+            mcp_force,
+        )?
+    };
+    let rule = install_ohmypi_rule(&rule_path, check, force)?;
     Ok(report(
         &request.target,
         vec![
@@ -1117,7 +1322,7 @@ fn ohmypi_remove(target: &Target, check: bool, force: bool) -> Result<Report> {
         force,
     )?;
     let rule_path = target.ohmypi_rule();
-    let rule = remove_managed_file(&rule_path, ohmypi_rule_source().as_bytes(), check, force)?;
+    let rule = remove_ohmypi_rule(&rule_path, check, force)?;
     Ok(report(
         target,
         vec![
@@ -1129,8 +1334,109 @@ fn ohmypi_remove(target: &Target, check: bool, force: bool) -> Result<Report> {
 
 fn ohmypi_rule_source() -> String {
     format!(
-        "---\ndescription: Load Noema memory policy for every Oh My Pi agent session\nalwaysApply: true\n---\n\n{BOOTSTRAP}\n"
+        "---\ndescription: Load Noema memory policy for every Oh My Pi agent session\nalwaysApply: true\n---\n\n{OHMYPI_BOOTSTRAP}\n"
     )
+}
+
+/// True when `bytes` is a stock Oh My Pi rule this installer owns: the current
+/// text or a previously shipped stock version. A match means the file is
+/// managed and may be upgraded or removed without `--force`; anything else is
+/// user customization and must be preserved.
+fn is_managed_ohmypi_rule(bytes: &[u8]) -> bool {
+    bytes == ohmypi_rule_source().as_bytes() || bytes == LEGACY_OHMYPI_RULE.as_bytes()
+}
+
+/// True when a customized Oh My Pi rule still names the Noema retrieval tools
+/// with the bare (unprefixed) form. Oh My Pi exposes MCP tools as
+/// `mcp__noema_<tool>`, so a rule that says `recall_context` or
+/// "call Noema recall_context" references a tool name that does not exist and
+/// will silently fail to retrieve. Used to warn after preserving such a rule.
+fn ohmypi_rule_uses_bare_tool_names(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    for tool in ["recall_context", "get_instructions"] {
+        let mut search_start = 0;
+        while let Some(offset) = text[search_start..].find(tool) {
+            let absolute = search_start + offset;
+            // Prefixed occurrences (`mcp__noema_recall_context`) are correct.
+            let prefixed = absolute >= 11 && &text[absolute - 11..absolute] == "mcp__noema_";
+            if !prefixed {
+                return true;
+            }
+            search_start = absolute + tool.len();
+        }
+    }
+    false
+}
+
+fn inspect_ohmypi_rule(path: &Path) -> Result<State> {
+    match fs::read(path) {
+        Ok(bytes) if bytes == ohmypi_rule_source().as_bytes() => Ok(State::UpToDate),
+        // A previously shipped stock rule is managed, not user content: report
+        // it as drift so `status --check` is honest about the outdated rule.
+        // Install upgrades it without --force; only a customized rule is
+        // preserved.
+        Ok(bytes) if is_managed_ohmypi_rule(&bytes) => Ok(State::Drift),
+        // A customized rule is user content the installer preserves, not drift.
+        Ok(_) => Ok(State::Preserved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::NotInstalled),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// When the bootstrap rule is customized and preserved, warn if it still names
+/// the Noema tools with the bare (unprefixed) form, which Oh My Pi cannot
+/// resolve. Returns `None` when there is nothing to warn about.
+pub fn ohmypi_preserved_rule_warning(target: &Target) -> Option<String> {
+    let rule = target.ohmypi_rule();
+    let bytes = fs::read(&rule).ok()?;
+    if !ohmypi_rule_uses_bare_tool_names(&bytes) {
+        return None;
+    }
+    Some(format!(
+        "warning: {} was customized and left unchanged, but it names the Noema tools without the `mcp__noema_` prefix Oh My Pi requires (e.g. `mcp__noema_recall_context`); retrieval will fail until it is updated",
+        rule.display()
+    ))
+}
+
+fn install_ohmypi_rule(path: &Path, check: bool, force: bool) -> Result<State> {
+    let expected = ohmypi_rule_source();
+    match fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && check => {
+            Ok(State::WouldInstall)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            write_atomic(path, expected.as_bytes())?;
+            Ok(State::Installed)
+        }
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        Ok(bytes) if bytes == expected.as_bytes() => Ok(State::Unchanged),
+        Ok(bytes) if is_managed_ohmypi_rule(&bytes) && check => Ok(State::WouldReplace),
+        Ok(bytes) if is_managed_ohmypi_rule(&bytes) => {
+            write_atomic(path, expected.as_bytes())?;
+            Ok(State::Replaced)
+        }
+        // A customized rule is user content: preserve it and let the rest of
+        // the install proceed. Only --force overwrites it.
+        Ok(_) if !force => Ok(State::Preserved),
+        Ok(_) if check => Ok(State::WouldReplace),
+        Ok(_) => {
+            write_atomic(path, expected.as_bytes())?;
+            Ok(State::Replaced)
+        }
+    }
+}
+
+fn remove_ohmypi_rule(path: &Path, check: bool, force: bool) -> Result<State> {
+    match fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::Unchanged),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        Ok(bytes) if !is_managed_ohmypi_rule(&bytes) && !force => Ok(State::Drift),
+        Ok(_) if check => Ok(State::WouldRemove),
+        Ok(_) => {
+            fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+            Ok(State::Removed)
+        }
+    }
 }
 
 fn claude_status(target: &Target) -> Result<Report> {
@@ -1745,20 +2051,32 @@ fn report(target: &Target, components: Vec<ComponentState>) -> Report {
 fn mcp_value(request: &Request, client: Client) -> Result<Value> {
     match (request.connection.transport, client) {
         (Transport::Stdio, Client::Codex) => unreachable!(),
-        (Transport::Stdio, Client::ClaudeCode | Client::OhMyPi) => Ok(json!({
-            "type": "stdio",
-            "command": request.connection.binary,
-            "args": ["--cortex", request.connection.cortex, "serve", "--transport", "stdio"]
-        })),
-        (Transport::Stdio, Client::Cursor) => Ok(json!({
-            "command": request.connection.binary,
-            "args": ["--cortex", request.connection.cortex, "serve", "--transport", "stdio"]
-        })),
-        (Transport::Stdio, Client::OpenCode) => Ok(json!({
-            "type": "local",
-            "command": [request.connection.binary, "--cortex", request.connection.cortex, "serve", "--transport", "stdio"],
-            "enabled": true
-        })),
+        (Transport::Stdio, Client::ClaudeCode | Client::OhMyPi) => {
+            let mut value = json!({
+                "type": "stdio",
+                "command": request.connection.binary,
+                "args": ["--cortex", request.connection.cortex, "serve", "--transport", "stdio"]
+            });
+            add_stdio_profile(&mut value, "env", request);
+            Ok(value)
+        }
+        (Transport::Stdio, Client::Cursor) => {
+            let mut value = json!({
+                "command": request.connection.binary,
+                "args": ["--cortex", request.connection.cortex, "serve", "--transport", "stdio"]
+            });
+            add_stdio_profile(&mut value, "env", request);
+            Ok(value)
+        }
+        (Transport::Stdio, Client::OpenCode) => {
+            let mut value = json!({
+                "type": "local",
+                "command": [request.connection.binary, "--cortex", request.connection.cortex, "serve", "--transport", "stdio"],
+                "enabled": true
+            });
+            add_stdio_profile(&mut value, "environment", request);
+            Ok(value)
+        }
         (Transport::Http, Client::ClaudeCode | Client::OhMyPi) => {
             let mut value =
                 json!({"type": "http", "url": request.connection.url.as_deref().unwrap()});
@@ -1788,6 +2106,17 @@ fn mcp_value(request: &Request, client: Client) -> Result<Value> {
         }
         (Transport::Http, Client::Codex) => unreachable!(),
     }
+}
+
+/// Stdio integrations select their tool surface through the process profile.
+/// `full` is the server default and leaves the profile key absent so existing
+/// configurations stay byte-identical; a restricted role adds the key.
+fn add_stdio_profile(value: &mut Value, key: &str, request: &Request) {
+    let role = request.connection.effective_role();
+    if role == Role::Full {
+        return;
+    }
+    value[key] = json!({"NOEMA_MCP_TOOL_PROFILE": role.name()});
 }
 
 fn claude_hook_value() -> Value {
@@ -2106,7 +2435,7 @@ fn is_noema_mcp(value: &Value) -> bool {
         .get("url")
         .and_then(Value::as_str)
         .and_then(|url| reqwest::Url::parse(url).ok())
-        .is_some_and(|url| url.path() == "/mcp")
+        .is_some_and(|url| Role::from_endpoint(url.path()).is_some())
 }
 
 fn inspect_codex_block(path: &Path) -> Result<(State, Option<Transport>)> {
@@ -3478,34 +3807,296 @@ mod tests {
     }
 
     #[test]
-    fn ohmypi_preflight_refuses_rule_drift_and_unknown_mcp() {
+    fn ohmypi_preflight_refuses_unknown_mcp() {
+        // A named MCP entry that is not recognized as Noema-managed is a hard
+        // refusal: nothing is written, even with --force, and remove refuses too.
         let temp = tempfile::tempdir().unwrap();
         let request = request(temp.path(), Client::OhMyPi);
         let path = request.target.ohmypi_mcp_config();
         let rule = request.target.ohmypi_rule();
         fs::create_dir_all(rule.parent().unwrap()).unwrap();
-        fs::write(&rule, "custom user rule").unwrap();
-        assert!(install(&request, false, false).unwrap().refused());
-        assert!(!path.exists());
-        assert_eq!(fs::read_to_string(&rule).unwrap(), "custom user rule");
-        assert!(install(&request, false, true).unwrap().healthy());
-
-        fs::write(&rule, "modified bootstrap").unwrap();
-        let installed = fs::read(&path).unwrap();
-        assert!(remove(&request.target, false, false).unwrap().refused());
-        assert_eq!(fs::read(&path).unwrap(), installed);
-        assert_eq!(fs::read_to_string(&rule).unwrap(), "modified bootstrap");
-        assert!(install(&request, false, true).unwrap().healthy());
 
         let unknown = "{\"mcpServers\":{\"noema\":{\"command\":\"other-server\"}}}\n";
         fs::write(&path, unknown).unwrap();
-        let rule_bytes = fs::read(&rule).unwrap();
+        // Refusal writes nothing: the unknown MCP entry is untouched and the
+        // rule is never created, even with --force.
         assert!(install(&request, false, true).unwrap().refused());
         assert_eq!(fs::read_to_string(&path).unwrap(), unknown);
-        assert_eq!(fs::read(&rule).unwrap(), rule_bytes);
+        assert!(!rule.exists());
         assert!(remove(&request.target, false, false).unwrap().refused());
         assert_eq!(fs::read_to_string(&path).unwrap(), unknown);
-        assert_eq!(fs::read(&rule).unwrap(), rule_bytes);
+        assert!(!rule.exists());
+    }
+
+    #[test]
+    fn ohmypi_customized_rule_preserved_on_url_change() {
+        // A customized bootstrap rule is user content: pointing integrate at a
+        // role URL writes the MCP connection and leaves the rule's bytes exactly
+        // the same. A re-run stays idempotent and still preserves the rule.
+        let temp = tempfile::tempdir().unwrap();
+        let mut request = request(temp.path(), Client::OhMyPi);
+        request.connection.transport = Transport::Http;
+        request.connection.url = Some("https://noema.example.com:3000/mcp/agent".into());
+        request.connection.role = Some(Role::Agent);
+        let path = request.target.ohmypi_mcp_config();
+        let rule = request.target.ohmypi_rule();
+        fs::create_dir_all(rule.parent().unwrap()).unwrap();
+        let custom = "my own rule text\n";
+        fs::write(&rule, custom).unwrap();
+
+        // Install writes the MCP at the role URL and preserves the rule.
+        assert!(install(&request, false, false).unwrap().healthy());
+        assert!(path.exists());
+        assert_eq!(fs::read_to_string(&rule).unwrap(), custom);
+        let mcp: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            mcp["mcpServers"]["noema"]["url"],
+            "https://noema.example.com:3000/mcp/agent"
+        );
+
+        // Re-run is idempotent: still healthy, rule bytes unchanged.
+        let rerun = install(&request, false, false).unwrap();
+        assert!(rerun.healthy());
+        assert_eq!(fs::read_to_string(&rule).unwrap(), custom);
+
+        // Status reports the customized rule as preserved, not drift.
+        let status = crate::integrate::status(&request.target).unwrap();
+        assert_eq!(status.components[1].state, State::Preserved);
+
+        // Remove still refuses to delete user content without --force.
+        assert!(remove(&request.target, false, false).unwrap().refused());
+        assert_eq!(fs::read_to_string(&rule).unwrap(), custom);
+    }
+
+    #[test]
+    fn ohmypi_managed_url_retarget_preserves_customized_rule() {
+        // Retargeting an existing managed MCP URL applies without --force and
+        // leaves a customized bootstrap rule untouched. --force remains the
+        // explicit path to overwrite that customized rule.
+        let temp = tempfile::tempdir().unwrap();
+        let mut request = request(temp.path(), Client::OhMyPi);
+        request.connection.transport = Transport::Http;
+        request.connection.url = Some("https://noema.example.com:3000/mcp/agent".into());
+        request.connection.role = Some(Role::Agent);
+        let path = request.target.ohmypi_mcp_config();
+        let rule = request.target.ohmypi_rule();
+        fs::create_dir_all(rule.parent().unwrap()).unwrap();
+        let custom = "my own rule text\n";
+        fs::write(&rule, custom).unwrap();
+
+        assert!(install(&request, false, false).unwrap().healthy());
+
+        // A different role URL updates the managed MCP entry without --force
+        // and preserves the customized rule bytes.
+        let mut other = request.clone();
+        other.connection.url = Some("https://noema.example.com:3000/mcp".into());
+        other.connection.role = Some(Role::Full);
+        let retarget = install(&other, false, false).unwrap();
+        assert!(retarget.healthy());
+        assert_eq!(retarget.components[1].state, State::Preserved);
+        let mcp: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            mcp["mcpServers"]["noema"]["url"],
+            "https://noema.example.com:3000/mcp"
+        );
+        assert_eq!(fs::read_to_string(&rule).unwrap(), custom);
+
+        // --force is the explicit overwrite path for the customized rule.
+        assert!(install(&other, false, true).unwrap().healthy());
+        assert_eq!(fs::read_to_string(&rule).unwrap(), ohmypi_rule_source());
+        let mcp: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            mcp["mcpServers"]["noema"]["url"],
+            "https://noema.example.com:3000/mcp"
+        );
+    }
+
+    #[test]
+    fn ohmypi_legacy_stock_rule_upgrades_without_force() {
+        // An install carrying the previously shipped stock rule must upgrade in
+        // place: install rewrites it, remove deletes it, neither reports drift.
+        let temp = tempfile::tempdir().unwrap();
+        let request = request(temp.path(), Client::OhMyPi);
+        let path = request.target.ohmypi_mcp_config();
+        let rule = request.target.ohmypi_rule();
+        fs::create_dir_all(rule.parent().unwrap()).unwrap();
+        fs::write(&rule, LEGACY_OHMYPI_RULE).unwrap();
+
+        // Status sees the outdated stock rule as drift (it is managed, not
+        // user content), but install upgrades it without --force.
+        let before = crate::integrate::status(&request.target).unwrap();
+        assert_eq!(before.components[1].state, State::Drift);
+        assert!(before.refused());
+        assert!(install(&request, false, false).unwrap().healthy());
+        assert_eq!(fs::read_to_string(&rule).unwrap(), ohmypi_rule_source());
+        assert!(path.exists());
+        // After the upgrade, status is honest again.
+        let after = crate::integrate::status(&request.target).unwrap();
+        assert_eq!(after.components[1].state, State::UpToDate);
+        assert!(after.healthy());
+
+        // Remove deletes the current stock rule without --force. A successful
+        // remove reports Removed (not "healthy"), so assert on the outcome.
+        let rem = remove(&request.target, false, false).unwrap();
+        assert!(!rem.refused());
+        assert!(!rule.exists());
+
+        // A legacy rule alone (no MCP config) is also removable without force.
+        fs::write(&rule, LEGACY_OHMYPI_RULE).unwrap();
+        let rem = remove(&request.target, false, false).unwrap();
+        assert!(!rem.refused());
+        assert!(!rule.exists());
+    }
+
+    #[test]
+    fn connection_spec_role_path_validation() {
+        for (path, expected) in [
+            ("/mcp", Role::Full),
+            ("/mcp/", Role::Full),
+            ("/mcp/agent", Role::Agent),
+            ("/mcp/agent/", Role::Agent),
+            ("/mcp/maintainer", Role::Maintainer),
+            ("/mcp/curator", Role::Curator),
+            ("/mcp/federation", Role::Federation),
+        ] {
+            let mut spec = ConnectionSpec {
+                cortex: "shared".into(),
+                binary: PathBuf::from("/usr/local/bin/noema"),
+                transport: Transport::Http,
+                url: Some(format!("https://noema.example.com:3000{path}")),
+                bearer_token_env: None,
+                role: None,
+            };
+            assert!(spec.validate().is_ok(), "path {path} should validate");
+            assert_eq!(
+                Role::from_endpoint(
+                    reqwest::Url::parse(spec.url.as_deref().unwrap())
+                        .unwrap()
+                        .path()
+                ),
+                Some(expected),
+                "path {path} should resolve to {expected}"
+            );
+        }
+        for path in ["/foo", "/mcp/unknown", "/mcp/agent/extra", "/MCP"] {
+            let mut spec = ConnectionSpec {
+                cortex: "shared".into(),
+                binary: PathBuf::from("/usr/local/bin/noema"),
+                transport: Transport::Http,
+                url: Some(format!("https://noema.example.com:3000{path}")),
+                bearer_token_env: None,
+                role: None,
+            };
+            assert!(spec.validate().is_err(), "path {path} should be rejected");
+        }
+    }
+
+    #[test]
+    fn http_role_url_normalizes_for_every_client() {
+        // The shared reconcile step rewrites a typed URL to the canonical role
+        // path before any client writes it, so a trailing slash or a bare
+        // `/mcp` never reaches the generated config as typed.
+        for client in [
+            Client::ClaudeCode,
+            Client::Cursor,
+            Client::OpenCode,
+            Client::OhMyPi,
+        ] {
+            let mut request = request(Path::new("/tmp"), client);
+            request.connection.transport = Transport::Http;
+            request.connection.url = Some("https://noema.example.com:3000/mcp/agent/".into());
+            request.connection.validate().unwrap();
+            assert_eq!(
+                request.connection.url.as_deref(),
+                Some("https://noema.example.com:3000/mcp/agent"),
+                "{client} should normalize a trailing-slash role URL"
+            );
+            assert_eq!(request.connection.effective_role(), Role::Agent);
+
+            let value = mcp_value(&request, client).unwrap();
+            assert_eq!(
+                value["url"],
+                json!("https://noema.example.com:3000/mcp/agent"),
+                "{client} should write the canonical role URL"
+            );
+        }
+    }
+
+    #[test]
+    fn http_role_url_rejects_invalid_paths_for_every_client() {
+        for client in [
+            Client::ClaudeCode,
+            Client::Cursor,
+            Client::OpenCode,
+            Client::OhMyPi,
+        ] {
+            for path in ["/mcp/unknown", "/mcp/agent/extra", "/nope"] {
+                let mut request = request(Path::new("/tmp"), client);
+                request.connection.transport = Transport::Http;
+                request.connection.url = Some(format!("https://noema.example.com:3000{path}"));
+                assert!(
+                    request.connection.validate().is_err(),
+                    "{client} should reject path {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ohmypi_rule_uses_prefixed_tool_names() {
+        let rule = ohmypi_rule_source();
+        assert!(rule.contains("mcp__noema_recall_context"));
+        assert!(rule.contains("mcp__noema_get_instructions"));
+        assert!(rule.contains("do not call manage_skill"));
+        // The shared bare-name bootstrap must not leak into the Oh My Pi rule.
+        assert!(!rule.contains("call Noema recall_context"));
+        assert!(!rule.contains("call get_instructions"));
+    }
+
+    #[test]
+    fn ohmypi_http_role_url_install_and_retarget() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut request = request(temp.path(), Client::OhMyPi);
+        request.connection.transport = Transport::Http;
+        request.connection.url = Some("https://noema.example.com:3000/mcp/agent".into());
+        request.connection.role = Some(Role::Agent);
+        let path = request.target.ohmypi_mcp_config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        assert!(install(&request, false, false).unwrap().healthy());
+        let installed = fs::read_to_string(&path).unwrap();
+        assert!(installed.contains("https://noema.example.com:3000/mcp/agent"));
+
+        // Re-running with a different managed role URL updates without --force.
+        let mut other = request.clone();
+        other.connection.url = Some("https://noema.example.com:3000/mcp".into());
+        other.connection.role = Some(Role::Full);
+        assert!(install(&other, false, false).unwrap().healthy());
+        let replaced = fs::read_to_string(&path).unwrap();
+        assert!(replaced.contains("https://noema.example.com:3000/mcp\""));
+        assert!(!replaced.contains("/mcp/agent"));
+    }
+
+    #[test]
+    fn stdio_profile_env_only_added_for_restricted_roles() {
+        // `full` must leave the profile key absent so existing configurations
+        // stay byte-identical and re-running install does not report drift.
+        let mut full = request(Path::new("/tmp"), Client::OhMyPi);
+        full.connection.transport = Transport::Stdio;
+        full.connection.role = Some(Role::Full);
+        let value = mcp_value(&full, Client::OhMyPi).unwrap();
+        assert!(value.get("env").is_none(), "full role must omit env");
+
+        full.connection.role = Some(Role::Agent);
+        let value = mcp_value(&full, Client::OhMyPi).unwrap();
+        assert_eq!(
+            value["env"]["NOEMA_MCP_TOOL_PROFILE"],
+            json!("agent"),
+            "restricted role must set the profile"
+        );
     }
 
     fn request(root: &Path, client: Client) -> Request {
@@ -3517,6 +4108,7 @@ mod tests {
                 transport: Transport::Stdio,
                 url: None,
                 bearer_token_env: None,
+                role: None,
             },
             prefetch: PrefetchInstall::Disabled,
         }

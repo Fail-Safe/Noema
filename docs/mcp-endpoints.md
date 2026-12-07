@@ -84,3 +84,36 @@ For HTTP, choose the endpoint URL instead of a process-wide profile. An unset or
 HTTP startup to fail with migration guidance, rather than silently turning a
 previously restricted process into a full-access interface. Remove that environment
 setting and configure clients to use the appropriate endpoint.
+
+## Selecting a role with `noema integrate`
+
+`noema integrate <client> install` accepts `--role agent|maintainer|curator|federation|full`
+(default `full`). For HTTP, the role is carried by the endpoint URL you pass to
+`--url`; `/mcp` is the full compatibility surface, not the only valid integrate
+URL, so `--url https://<host>:3000/mcp/agent` is accepted and written as-is. For
+stdio, `--role` sets `NOEMA_MCP_TOOL_PROFILE` in the generated server entry;
+`full` leaves it unset so existing configurations stay unchanged.
+
+```
+noema integrate ohmypi install --transport http --url https://noema.example.com:3000/mcp/agent
+noema integrate codex install --transport stdio --role agent
+```
+
+For Oh My Pi, re-running install updates a managed Noema MCP role URL when you
+pass a new one, and preserves a customized bootstrap rule. Unrecognized
+(`conflict`) MCP entries and customized rules are left alone unless you pass
+`--force`, which remains the explicit overwrite path for those.
+
+### Oh My Pi: optional `manage_skill` approval
+
+The generated Oh My Pi bootstrap rule already instructs the model not to call
+`manage_skill` during memory bootstrap. If you want to enforce that at the tool
+layer as well, add this to `~/.omp/agent/config.yml` by hand; `noema integrate`
+does not write it, because a round trip through the config would reformat your
+hand-tuned global settings:
+
+```yaml
+tools:
+  approval:
+    manage_skill: deny
+```

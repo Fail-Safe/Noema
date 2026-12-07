@@ -767,6 +767,27 @@ impl From<IntegrationTransport> for crate::integrate::Transport {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum IntegrationRole {
+    Agent,
+    Maintainer,
+    Curator,
+    Federation,
+    Full,
+}
+
+impl From<IntegrationRole> for crate::integrate::Role {
+    fn from(value: IntegrationRole) -> Self {
+        match value {
+            IntegrationRole::Agent => Self::Agent,
+            IntegrationRole::Maintainer => Self::Maintainer,
+            IntegrationRole::Curator => Self::Curator,
+            IntegrationRole::Federation => Self::Federation,
+            IntegrationRole::Full => Self::Full,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum IntegrateCommand {
     /// List supported agent clients
@@ -867,6 +888,11 @@ struct IntegrationConnectionArgs {
     /// Environment variable containing the HTTP bearer token; never the token value
     #[arg(long)]
     bearer_token_env: Option<String>,
+    /// Tool surface selection. HTTP writes the matching role endpoint path;
+    /// stdio sets `NOEMA_MCP_TOOL_PROFILE`. When omitted, HTTP derives the role
+    /// from the URL path and stdio uses the full compatibility surface.
+    #[arg(long, value_enum)]
+    role: Option<IntegrationRole>,
     /// Install prompt-time Noema context injection (Codex only)
     #[arg(long)]
     prefetch: bool,
@@ -4135,6 +4161,7 @@ fn integrate_client_command(
             let target = integration_target(client, args.scope.into())?;
             let report = crate::integrate::status(&target)?;
             render_integration_report(&report);
+            print_ohmypi_preserved_warning(client, &target);
             if args.check && !report.healthy() {
                 bail!("integration check failed");
             }
@@ -4143,6 +4170,7 @@ fn integrate_client_command(
             let request = integration_request_from_args(selected, client, args.connection)?;
             let report = crate::integrate::install(&request, args.check, args.force)?;
             render_integration_report(&report);
+            print_ohmypi_preserved_warning(client, &request.target);
             if report
                 .components
                 .iter()
@@ -4194,6 +4222,7 @@ fn integrate_client_command(
                 crate::integrate::Transport::Stdio,
                 None,
                 None,
+                None,
                 crate::integrate::PrefetchInstall::Disabled,
             )?;
             crate::integrate::capture(&request, args.client_binary.as_deref(), &args.client_args)?;
@@ -4233,10 +4262,12 @@ fn integration_request_from_args(
         args.transport.into(),
         args.url,
         args.bearer_token_env,
+        args.role.map(crate::integrate::Role::from),
         prefetch,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn integration_request(
     selected: Option<&str>,
     client: crate::integrate::Client,
@@ -4244,6 +4275,7 @@ fn integration_request(
     transport: crate::integrate::Transport,
     url: Option<String>,
     bearer_token_env: Option<String>,
+    role: Option<crate::integrate::Role>,
     prefetch: crate::integrate::PrefetchInstall,
 ) -> Result<crate::integrate::Request> {
     let cortex = Cortex::resolve(selected)?;
@@ -4254,6 +4286,7 @@ fn integration_request(
         transport,
         url,
         bearer_token_env,
+        role,
         prefetch,
     )
 }
@@ -4279,6 +4312,18 @@ fn render_integration_report(report: &crate::integrate::Report) {
             transport
         );
         println!("    {}", component.path.display());
+    }
+}
+
+fn print_ohmypi_preserved_warning(
+    client: crate::integrate::Client,
+    target: &crate::integrate::Target,
+) {
+    if client != crate::integrate::Client::OhMyPi {
+        return;
+    }
+    if let Some(warning) = crate::integrate::ohmypi_preserved_rule_warning(target) {
+        println!("  {warning}");
     }
 }
 
