@@ -111,7 +111,7 @@ noema integrate ohmypi install --scope user --transport http \
 
 Review, obtain permission, and repeat the installation without `--check` to apply it. The same preview, pending-exit, scope, drift, and restart rules apply. **Caveat:** in this version, adapter `print`/`install` still resolve a registered local cortex even for HTTP. That local selection does not establish the remote server's identity. Do not initialize a dummy local cortex to satisfy this limitation.
 
-The adapter currently accepts only the exact URL path `/mcp`; role endpoints such as `/mcp/agent` require native/manual client configuration instead.
+The adapter accepts the documented role endpoint paths (`/mcp`, `/mcp/agent`, `/mcp/maintainer`, `/mcp/curator`, `/mcp/federation`); `/mcp` remains the full compatibility surface. See [MCP tool endpoints](../mcp-endpoints.md).
 
 For a remote-only machine without a registered local cortex, use the chosen client's documented native HTTP MCP configuration instead: safely merge the existing endpoint and a bearer **environment-variable reference**, not a token value. Client schemas differ; do not invent a universal JSON format. `noema serve --print-config` can preview a local stdio fragment for unsupported clients, but it is not an arbitrary remote-URL generator. Configure equivalent startup memory guidance as in step 4. Clearly report manual configuration rather than claiming the adapter installed it.
 
