@@ -38,6 +38,9 @@ class RenderHomebrewTest(unittest.TestCase):
         self.assertIn("class Noema < Formula", formula)
         self.assertIn("noema_0.20.0_linux_arm64.tar.gz", formula)
         self.assertIn('arch arm: "arm64", intel: "amd64"', cask)
+        self.assertIn("postflight_steps do", cask)
+        self.assertNotIn("postflight do", cask)
+        self.assertIn('"{{staged_path}}/noema"', cask)
         self.assertNotIn("noema-beta", formula)
 
     def test_musl_archives_do_not_change_homebrew_metadata(self):

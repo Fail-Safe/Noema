@@ -96,8 +96,8 @@ def cask(version: str, base_url: str, dist: Path) -> str:
         "\n"
         '  binary "noema"\n'
         "\n"
-        "  postflight do\n"
-        '    system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/noema"]\n'
+        "  postflight_steps do\n"
+        '    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{staged_path}}/noema"]\n'
         "  end\n"
         "end\n"
     )
