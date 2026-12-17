@@ -1,0 +1,14 @@
+# The noema CLI builds its full clap command tree (190+ variants across nested
+# subcommands) recursively on the main thread during `Cli::parse()`. Windows
+# reserves only ~1 MiB for a binary's main-thread stack by default, and clap
+# 4.6.10's command-tree codegen pushed construction past that limit, overflowing
+# the stack (`thread 'main' has overflowed its stack`) on every CLI invocation.
+# POSIX hosts default to 8 MiB, so this only ever manifested on Windows.
+#
+# `/STACK` reserves virtual address space lazily (no runtime cost until the stack
+# actually grows). Refs the clap 4.6.10 Windows CI failure on PR #281.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
