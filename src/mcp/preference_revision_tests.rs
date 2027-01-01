@@ -7,6 +7,7 @@ fn params(revision: Option<String>) -> RecallContextParams {
         known_preferences_revision: revision,
         limit_per_query: None,
         max_body_chars: Some(4000),
+        max_tokens: None,
         all: false,
         mode: "lexical".into(),
         record_usage: false,

@@ -152,11 +152,10 @@ impl Model<'_> {
                 KeyCode::Char(c)
                     if !key
                         .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && input.len() < 16384 =>
                 {
-                    if input.len() < 16384 {
-                        input.push(c);
-                    }
+                    input.push(c);
                 }
                 _ => {}
             }

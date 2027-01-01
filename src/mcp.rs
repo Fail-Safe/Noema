@@ -47,7 +47,13 @@ const MAX_RECALL_MATCHES: usize = 5;
 const DEFAULT_RECALL_BODY_CHARS: usize = 4_000;
 const MAX_RECALL_BODY_CHARS: usize = 12_000;
 const MAX_RECALL_PREFERENCES: usize = 24;
+const MAX_RECALL_TOKENS: usize = 200_000;
 const MAX_CREATE_TRACES: usize = 16;
+
+/// JSON-RPC internal error code, reused for structured mutation refusals so
+/// clients keep treating them as tool-execution errors while reading the
+/// structured `kind`/`field` payload instead of a bare "Internal error".
+const INTERNAL_ERROR_CODE: i32 = -32603;
 
 const AGENT_TOOLS: &[&str] = &[
     "get_instructions",
@@ -253,6 +259,9 @@ struct GetParams {
     /// Record this as an agent read for memory-tier promotion signals (default false). Pass true for task-driven retrieval where the read should count toward durability.
     #[serde(default)]
     record_usage: bool,
+    /// Optional maximum Unicode characters of the body to return (structure-aware cut, same boundaries as recall_context; 1..=12000). Omit for the full body.
+    #[serde(default)]
+    max_chars: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -503,6 +512,9 @@ struct RecallContextParams {
     limit_per_query: Option<usize>,
     /// Maximum Unicode characters returned from each trace body (default 4000, maximum 12000)
     max_body_chars: Option<usize>,
+    /// Optional total body budget in estimated tokens across preferences and all query matches (1..=200000). When set, per-trace body limits shrink so the estimated tokens of returned bodies never exceed the budget; preferences are served first, then queries in order. Traces that cannot fit any body still return metadata with an empty body.
+    #[serde(default)]
+    max_tokens: Option<usize>,
     /// Include archived traces in task-specific search results
     #[serde(default)]
     all: bool,
@@ -532,6 +544,12 @@ struct RecallTrace {
     source_locked: bool,
     body: String,
     body_truncated: bool,
+    /// Unicode characters actually present in `body` after the bounded cut.
+    returned_chars: usize,
+    /// Unicode characters in the full trace body before any cut.
+    full_chars: usize,
+    /// Dependency-free token estimate of the returned `body`.
+    estimated_tokens: usize,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -553,6 +571,10 @@ struct RecallContextOutput {
     preference_results_truncated: bool,
     results: Vec<RecallQueryResult>,
     usage_recorded: bool,
+    /// Sum of per-trace token estimates over preferences and all query matches.
+    estimated_tokens_returned: usize,
+    /// Sum of estimated tokens omitted by bounded cuts across truncated traces.
+    estimated_tokens_omitted: usize,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -830,10 +852,18 @@ impl NoemaServer {
     }
 
     #[tool(
-        description = "Get a trace by ID, including its full body. Accepts bare IDs or noema:{id} / noe://trace/{id} citations.",
+        description = "Get a trace by ID, including its full body. Accepts bare IDs or noema:{id} / noe://trace/{id} citations. Pass max_chars for a structure-aware bounded body window with truncation metadata instead of the full body.",
         annotations(read_only_hint = true)
     )]
     async fn get_trace(&self, Parameters(p): Parameters<GetParams>) -> Result<String, ErrorData> {
+        if let Some(max_chars) = p.max_chars
+            && !(1..=MAX_RECALL_BODY_CHARS).contains(&max_chars)
+        {
+            return Err(ErrorData::invalid_params(
+                format!("max_chars must be between 1 and {MAX_RECALL_BODY_CHARS}"),
+                None,
+            ));
+        }
         let cx = self.open().await?;
         let started = Instant::now();
         let result = cx.get_trace(&p.id).and_then(|value| {
@@ -850,11 +880,20 @@ impl NoemaServer {
             result.is_ok().then_some(1),
             None,
             Some(p.record_usage && result.is_ok()),
+            None,
         );
         let (row, trace) = result.map_err(mcp_error)?;
-        Ok(json_text(
-            json!({"id":row.id,"citation":crate::trace::citation_ref(&row.id),"title":row.title,"type":row.trace_type,"tier":row.tier,"author":row.author,"tags":row.tags,"derived_from":row.derived_from,"origin":row.origin,"created":row.created_at,"updated":row.updated_at,"body":trace.body,"content_hash":row.content_hash,"source_hash":row.source_hash,"source_locked":row.source_locked}),
-        ))
+        let mut value = json!({"id":row.id,"citation":crate::trace::citation_ref(&row.id),"title":row.title,"type":row.trace_type,"tier":row.tier,"author":row.author,"tags":row.tags,"derived_from":row.derived_from,"origin":row.origin,"created":row.created_at,"updated":row.updated_at,"body":trace.body,"content_hash":row.content_hash,"source_hash":row.source_hash,"source_locked":row.source_locked});
+        if let Some(max_chars) = p.max_chars {
+            let (body, body_truncated, returned_chars, full_chars) =
+                truncate_body(&trace.body, max_chars);
+            value["body"] = json!(body);
+            value["body_truncated"] = json!(body_truncated);
+            value["returned_chars"] = json!(returned_chars);
+            value["full_chars"] = json!(full_chars);
+            value["estimated_tokens"] = json!(crate::token_estimate::estimate_tokens(&body));
+        }
+        Ok(json_text(value))
     }
 
     #[tool(description = "Create a new trace")]
@@ -874,6 +913,7 @@ impl NoemaServer {
             started,
             result.is_ok(),
             result.is_ok().then_some(1),
+            None,
             None,
             None,
         );
@@ -945,6 +985,7 @@ impl NoemaServer {
             Some(i64::try_from(receipts.len()).unwrap_or(i64::MAX)),
             None,
             None,
+            None,
         );
         Ok(Json(CreateTracesOutput {
             status: if failures.is_empty() {
@@ -983,18 +1024,19 @@ impl NoemaServer {
                     Some(rows.len() as i64),
                     Some(search.mode.as_str()),
                     None,
+                    None,
                 );
                 Ok(search.note + &format_rows(&rows))
             }
             Err(err) => {
-                record_mcp_op(&cx, "search_traces", started, false, None, None, None);
+                record_mcp_op(&cx, "search_traces", started, false, None, None, None, None);
                 Err(mcp_error(err))
             }
         }
     }
 
     #[tool(
-        description = "Retrieve startup preferences and bounded full trace bodies for several task queries in one read-only call. Use this continuity fast path instead of separate list/search/get calls when available. Send known_preferences_revision only while the corresponding preference bodies remain available in the current context; matching revisions omit preference bodies while task searches still run.",
+        description = "Retrieve startup preferences and bounded full trace bodies for several task queries in one read-only call. Use this continuity fast path instead of separate list/search/get calls when available. Send known_preferences_revision only while the corresponding preference bodies remain available in the current context; matching revisions omit preference bodies while task searches still run. Bounded bodies are cut at paragraph or line boundaries when possible; returned_chars, full_chars, and estimated_tokens describe each cut, and get_trace with the trace id returns the full body. max_tokens optionally caps the whole response in estimated tokens.",
         annotations(read_only_hint = true)
     )]
     async fn recall_context(
@@ -1028,6 +1070,15 @@ impl NoemaServer {
                 None,
             ));
         }
+        let max_tokens = p.max_tokens;
+        if let Some(budget) = max_tokens
+            && !(1..=MAX_RECALL_TOKENS).contains(&budget)
+        {
+            return Err(ErrorData::invalid_params(
+                format!("max_tokens must be between 1 and {MAX_RECALL_TOKENS}"),
+                None,
+            ));
+        }
 
         let mut cx = self.open().await?;
         let started = Instant::now();
@@ -1051,11 +1102,28 @@ impl NoemaServer {
                 && p.known_preferences_revision == preferences_revision;
             let mut returned_ids = HashSet::new();
             let mut preferences = Vec::new();
+            // Shared token budget: preferences are served first, then queries in
+            // order. Each trace's body limit shrinks with the remaining budget;
+            // traces that cannot fit any body still return metadata with an
+            // empty body. `estimated_tokens_returned` is computed from the
+            // actual returned bodies, not from the budget.
+            let mut remaining_tokens = max_tokens.unwrap_or(usize::MAX);
+            let mut estimated_tokens_returned = 0usize;
+            let mut estimated_tokens_omitted = 0usize;
             for row in preference_rows.iter().take(MAX_RECALL_PREFERENCES) {
                 returned_ids.insert(row.id.clone());
-                if !preferences_unchanged {
-                    preferences.push(recall_trace(&cx, &row.id, max_body_chars)?);
+                if preferences_unchanged {
+                    continue;
                 }
+                let cached_body = cx.recall_body(row)?;
+                let body_limit = budget_body_limit(remaining_tokens, max_body_chars);
+                let (mut matched, omitted) =
+                    recall_trace_with_budget(&cx, &row.id, &cached_body, body_limit)?;
+                remaining_tokens = remaining_tokens.saturating_sub(matched.estimated_tokens);
+                estimated_tokens_returned += matched.estimated_tokens;
+                estimated_tokens_omitted += omitted;
+                matched.title = row.title.clone();
+                preferences.push(matched);
             }
 
             let mut results = Vec::with_capacity(p.queries.len());
@@ -1065,7 +1133,13 @@ impl NoemaServer {
                 let mut matches = Vec::new();
                 for row in search.rows.iter().take(limit) {
                     returned_ids.insert(row.id.clone());
-                    let mut matched = recall_trace(&cx, &row.id, max_body_chars)?;
+                    let cached_body = cx.recall_body(row)?;
+                    let body_limit = budget_body_limit(remaining_tokens, max_body_chars);
+                    let (mut matched, omitted) =
+                        recall_trace_with_budget(&cx, &row.id, &cached_body, body_limit)?;
+                    remaining_tokens = remaining_tokens.saturating_sub(matched.estimated_tokens);
+                    estimated_tokens_returned += matched.estimated_tokens;
+                    estimated_tokens_omitted += omitted;
                     matched.title = row.title.clone();
                     matches.push(matched);
                 }
@@ -1091,9 +1165,15 @@ impl NoemaServer {
                 preference_results_truncated,
                 results,
                 usage_recorded: p.record_usage,
+                estimated_tokens_returned,
+                estimated_tokens_omitted,
             })
         }
         .await;
+        let recall_tokens = outcome
+            .as_ref()
+            .ok()
+            .map(|output| output.estimated_tokens_returned);
         record_mcp_op(
             &cx,
             "recall_context",
@@ -1113,6 +1193,7 @@ impl NoemaServer {
                 p.mode.as_str()
             }),
             Some(p.record_usage),
+            recall_tokens.and_then(|tokens| i64::try_from(tokens).ok()),
         );
         outcome.map(Json).map_err(mcp_error)
     }
@@ -1175,6 +1256,7 @@ impl NoemaServer {
                     Some(rows.len() as i64),
                     Some(effective_mode.as_str()),
                     None,
+                    None,
                 );
                 Ok(json_text(json!({"mode":mode,"note":note,"results":rows})))
             }
@@ -1186,6 +1268,7 @@ impl NoemaServer {
                     false,
                     None,
                     Some(effective_mode.as_str()),
+                    None,
                     None,
                 );
                 Err(mcp_error(err))
@@ -1254,7 +1337,7 @@ impl NoemaServer {
             trace.body = v;
         }
         cx.update_trace(&p.id, &mut trace, true)
-            .map_err(mcp_error)?;
+            .map_err(mcp_mutation_error)?;
         Ok("Trace updated".into())
     }
 
@@ -1667,7 +1750,7 @@ impl NoemaServer {
         self.open()
             .await?
             .append(&p.id, &p.content, false)
-            .map_err(mcp_error)?;
+            .map_err(mcp_mutation_error)?;
         Ok(format!("Content appended to trace {}.", p.id))
     }
     #[tool(
@@ -1722,7 +1805,7 @@ impl NoemaServer {
         self.open()
             .await?
             .resolve_divergence(&p.id, &accept, &body)
-            .map_err(mcp_error)?;
+            .map_err(mcp_mutation_error)?;
         if !accept.is_empty() {
             Ok(format!(
                 "Divergence {} resolved (accepted {}).",
@@ -2591,6 +2674,7 @@ pub async fn preference_snapshot(
             known_preferences_revision: None,
             limit_per_query: None,
             max_body_chars: Some(max_body_chars),
+            max_tokens: None,
             all: false,
             mode: "lexical".into(),
             record_usage: false,
@@ -2715,6 +2799,11 @@ derived_from when synthesizing conclusions from existing traces.
 
 append_trace is useful for running logs and fire-and-forget writes because it
 appends content without reading the full trace first.
+
+Long-tier traces are immutable: update_trace and append_trace refuse them with
+a structured `{{"kind": "immutable", "field": "long_tier_content"}}` error that
+must not be retried. Tags remain mutable on long-tier traces, so use
+set_trace_tags or append_trace_tags for their retrieval metadata.
 
 Use set_trace_tags or append_trace_tags for per-trace retrieval metadata
 hygiene. Use tag_stats and tag_doctor to inspect the cortex-wide taxonomy.
@@ -3046,33 +3135,87 @@ fn preference_revision(
     Ok(format!("sha256:{:x}", Sha256::digest(view)))
 }
 
-fn recall_trace(cortex: &Cortex, id: &str, max_body_chars: usize) -> Result<RecallTrace> {
+/// Build one recall entry for `id`, cutting `full_body` to at most `body_limit`
+/// Unicode characters at a structure-aware boundary. `estimated_tokens_omitted`
+/// is the estimated-token difference between the full body and the returned cut.
+fn recall_trace_with_budget(
+    cortex: &Cortex,
+    id: &str,
+    full_body: &str,
+    body_limit: usize,
+) -> Result<(RecallTrace, usize)> {
     let row = cortex.get(id)?;
-    let cached_body = cortex.recall_body(&row)?;
-    let (body, body_truncated) = truncate_chars(&cached_body, max_body_chars);
-    Ok(RecallTrace {
-        id: row.id,
-        title: row.title,
-        trace_type: row.trace_type,
-        tier: row.tier,
-        author: row.author,
-        origin: row.origin,
-        tags: row.tags,
-        derived_from: row.derived_from,
-        created: row.created_at,
-        updated: row.updated_at,
-        content_hash: row.content_hash,
-        source_hash: row.source_hash,
-        source_locked: row.source_locked,
-        body,
-        body_truncated,
-    })
+    let (body, body_truncated, returned_chars, full_chars) = truncate_body(full_body, body_limit);
+    let estimated_tokens = crate::token_estimate::estimate_tokens(&body);
+    let estimated_tokens_omitted = if body_truncated {
+        crate::token_estimate::estimate_tokens(full_body).saturating_sub(estimated_tokens)
+    } else {
+        0
+    };
+    Ok((
+        RecallTrace {
+            id: row.id,
+            title: row.title,
+            trace_type: row.trace_type,
+            tier: row.tier,
+            author: row.author,
+            origin: row.origin,
+            tags: row.tags,
+            derived_from: row.derived_from,
+            created: row.created_at,
+            updated: row.updated_at,
+            content_hash: row.content_hash,
+            source_hash: row.source_hash,
+            source_locked: row.source_locked,
+            body,
+            body_truncated,
+            returned_chars,
+            full_chars,
+            estimated_tokens,
+        },
+        estimated_tokens_omitted,
+    ))
 }
 
-fn truncate_chars(value: &str, limit: usize) -> (String, bool) {
-    let mut chars = value.chars();
-    let body: String = chars.by_ref().take(limit).collect();
-    (body, chars.next().is_some())
+/// Per-trace body limit under a shared token budget, capped by
+/// `max_body_chars`. The allowance is the worst-case char count the estimator
+/// can charge at most one token per char (CJK), so the returned body's
+/// estimate never exceeds the remaining budget regardless of script; a flat
+/// chars-per-token factor would overshoot up to 4x on CJK text. Zero
+/// remaining budget yields an empty body.
+fn budget_body_limit(remaining_tokens: usize, max_body_chars: usize) -> usize {
+    remaining_tokens.min(max_body_chars)
+}
+
+/// Structure-aware bounded cut: prefer cutting at a blank line, else at a line
+/// end, else hard char cut. Returns `(body, truncated, returned_chars, full_chars)`.
+/// The cut keeps at least half the limit when a boundary exists within the
+/// prefix; trailing whitespace of the cut is trimmed.
+fn truncate_body(value: &str, limit: usize) -> (String, bool, usize, usize) {
+    let full_chars = value.chars().count();
+    if full_chars <= limit {
+        return (value.to_owned(), false, full_chars, full_chars);
+    }
+    let prefix: String = value.chars().take(limit).collect();
+    let half = limit / 2;
+    let cut = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| *ch == '\n')
+        .map(|(index, _)| {
+            // Prefer the blank line that starts the paragraph break.
+            if index >= 2 && prefix.as_bytes().get(index - 1) == Some(&b'\n') {
+                prefix[..index - 1].chars().count()
+            } else {
+                prefix[..index].chars().count()
+            }
+        })
+        .filter(|index| *index >= half)
+        .unwrap_or_else(|| prefix.chars().count());
+    let body = prefix.chars().take(cut).collect::<String>();
+    let body = body.trim_end();
+    let returned_chars = body.chars().count();
+    (body.to_owned(), true, returned_chars, full_chars)
 }
 
 fn resolve_search_mode(
@@ -3172,6 +3315,7 @@ fn elapsed_ms(started: Instant) -> i64 {
     i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_mcp_op(
     cx: &Cortex,
     op: &str,
@@ -3180,6 +3324,7 @@ fn record_mcp_op(
     result_count: Option<i64>,
     mode: Option<&str>,
     usage_recorded: Option<bool>,
+    estimated_tokens_returned: Option<i64>,
 ) {
     cx.record_op_metric_lossy(&OpMetricInput {
         op,
@@ -3189,6 +3334,7 @@ fn record_mcp_op(
         result_count,
         mode,
         usage_recorded,
+        estimated_tokens_returned,
     });
 }
 
@@ -3351,6 +3497,25 @@ fn mcp_error(error: impl std::fmt::Display) -> ErrorData {
     ErrorData::internal_error(error.to_string(), None)
 }
 
+/// Map a cortex mutation refusal to a structured, non-retryable MCP error.
+/// Structural refusals (long-tier immutability, source locks) must never be
+/// presented as transient failures: an agent that retries them loops forever.
+fn mcp_mutation_error(error: impl std::fmt::Display) -> ErrorData {
+    let message = error.to_string();
+    let refusal = if message.contains("long-term trace is immutable") {
+        json!({"kind": "immutable", "field": "long_tier_content"})
+    } else if message.contains("source-locked") {
+        json!({"kind": "immutable", "field": "source_lock"})
+    } else {
+        return ErrorData::internal_error(message, None);
+    };
+    ErrorData::new(
+        rmcp::model::ErrorCode(INTERNAL_ERROR_CODE),
+        message,
+        Some(refusal),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3380,6 +3545,104 @@ mod tests {
             source_hash: String::new(),
             source_locked: false,
         }
+    }
+
+    fn update_params(id: &str, title: Option<String>, body: Option<String>) -> UpdateParams {
+        UpdateParams {
+            id: id.into(),
+            title,
+            trace_type: None,
+            author: None,
+            tags: None,
+            derived_from: None,
+            body,
+        }
+    }
+
+    #[tokio::test]
+    async fn update_trace_on_long_tier_trace_returns_structural_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        Cortex::create("test", temp.path()).unwrap();
+        let root = temp.path().join("test");
+        let server = NoemaServer::new("test", &root, false).unwrap();
+        let cx = server.open().await.unwrap();
+        let mut trace = Trace::new("Durable", "fact", "agent-test", vec![], "body");
+        cx.add(&mut trace).unwrap();
+        let id = trace.frontmatter.id.clone();
+        cx.promote(&id, "mid").unwrap();
+        cx.promote(&id, "long").unwrap();
+        drop(cx);
+
+        let err = server
+            .update_trace(Parameters(update_params(
+                &id,
+                Some("renamed".into()),
+                Some("rewritten".into()),
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode(INTERNAL_ERROR_CODE));
+        let data = err.data.expect("structured refusal payload");
+        assert_eq!(data["kind"], "immutable");
+        assert_eq!(data["field"], "long_tier_content");
+        assert!(err.message.contains("immutable"), "{}", err.message);
+
+        // append_trace routes through the same refusal.
+        let err = server
+            .append_trace(Parameters(AppendParam {
+                id: id.clone(),
+                content: "more".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.data.expect("structured refusal payload")["field"],
+            "long_tier_content"
+        );
+
+        // Tags remain mutable on long-tier traces.
+        server
+            .set_trace_tags(Parameters(TagsParam {
+                id: id.clone(),
+                tags: StringListInput::One("kept".into()),
+            }))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_trace_on_source_locked_trace_returns_structural_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        Cortex::create("test", temp.path()).unwrap();
+        let root = temp.path().join("test");
+        let server = NoemaServer::new("test", &root, false).unwrap();
+        let cx = server.open().await.unwrap();
+        let mut trace = Trace::new("Locked", "fact", "agent-test", vec![], "body");
+        trace.frontmatter.source_locked = true;
+        trace.frontmatter.origin = "peer".into();
+        cx.add(&mut trace).unwrap();
+        let id = trace.frontmatter.id.clone();
+        drop(cx);
+
+        let err = server
+            .update_trace(Parameters(update_params(&id, Some("renamed".into()), None)))
+            .await
+            .unwrap_err();
+        let data = err.data.expect("structured refusal payload");
+        assert_eq!(data["kind"], "immutable");
+        assert_eq!(data["field"], "source_lock");
+    }
+
+    #[test]
+    fn instructions_document_long_tier_immutability() {
+        let temp = tempfile::tempdir().unwrap();
+        Cortex::create("test", temp.path()).unwrap();
+        let root = temp.path().join("test");
+        let cortex = Cortex::open("test", &root).unwrap();
+        let markdown = render_instructions(&cortex.manifest);
+        assert!(markdown.contains("Long-tier traces are immutable"));
+        assert!(markdown.contains("\"kind\": \"immutable\""));
+        assert!(markdown.contains("must not be retried"));
     }
 
     #[test]
@@ -3784,6 +4047,7 @@ mod tests {
                 known_preferences_revision: None,
                 limit_per_query: Some(1),
                 max_body_chars: None,
+                max_tokens: None,
                 all: false,
                 mode: "lexical".into(),
                 record_usage: false,
@@ -3815,6 +4079,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_trace_max_chars_returns_bounded_window_with_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        Cortex::create("test", temp.path()).unwrap();
+        let root = temp.path().join("test");
+        let cx = Cortex::open("test", &root).unwrap();
+        let body = "First paragraph of the trace.\n\nSecond paragraph with more detail.\n";
+        let mut trace = Trace::new("Example", "fact", "test", vec![], body);
+        let id = trace.frontmatter.id.clone();
+        cx.add(&mut trace).unwrap();
+        drop(cx);
+        let server = NoemaServer::new("test", &root, false).unwrap();
+
+        // Omitted max_chars: full body, no truncation metadata.
+        let full: serde_json::Value = serde_json::from_str(
+            &server
+                .get_trace(Parameters(GetParams {
+                    id: id.clone(),
+                    record_usage: false,
+                    max_chars: None,
+                }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(full["body"], body);
+        assert!(full.get("body_truncated").is_none());
+
+        // Bounded window: structure-aware cut with truncation metadata.
+        let bounded: serde_json::Value = serde_json::from_str(
+            &server
+                .get_trace(Parameters(GetParams {
+                    id: id.clone(),
+                    record_usage: false,
+                    max_chars: Some(20),
+                }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bounded["body_truncated"], true);
+        assert_eq!(bounded["returned_chars"], 20);
+        assert_eq!(bounded["full_chars"], body.chars().count());
+        // 20 ASCII chars -> ceil(20/4) = 5 tokens.
+        assert_eq!(bounded["estimated_tokens"], 5);
+        assert!(bounded["body"].as_str().unwrap().chars().count() <= 20);
+
+        // Out-of-range window is rejected.
+        let err = server
+            .get_trace(Parameters(GetParams {
+                id,
+                record_usage: false,
+                max_chars: Some(0),
+            }))
+            .await;
+        assert!(err.is_err());
+    }
+
+    #[tokio::test]
     async fn read_hint_preserves_get_trace_usage_tracking() {
         let temp = tempfile::tempdir().unwrap();
         Cortex::create("test", temp.path()).unwrap();
@@ -3830,6 +4152,7 @@ mod tests {
                 .get_trace(Parameters(GetParams {
                     id: id.clone(),
                     record_usage,
+                    max_chars: None,
                 }))
                 .await
                 .unwrap();
@@ -3866,6 +4189,7 @@ mod tests {
             .get_trace(Parameters(GetParams {
                 id,
                 record_usage: true,
+                max_chars: None,
             }))
             .await;
         assert!(result.is_err());
@@ -3883,9 +4207,65 @@ mod tests {
     }
 
     #[test]
-    fn recall_body_limit_preserves_unicode_boundaries() {
-        assert_eq!(truncate_chars("abé🙂z", 4), ("abé🙂".into(), true));
-        assert_eq!(truncate_chars("abé", 4), ("abé".into(), false));
+    fn budget_body_limit_respects_token_estimator() {
+        // Worst-case allowance: one token per char, so the estimate of any
+        // body of this length stays within the remaining budget.
+        assert_eq!(budget_body_limit(10, 12_000), 10);
+        assert_eq!(budget_body_limit(0, 12_000), 0);
+        // ASCII bodies of this length estimate below the budget (ceil/4).
+        assert!(crate::token_estimate::estimate_tokens(&"x".repeat(10)) <= 10);
+        // CJK bodies of this length estimate exactly at the budget.
+        assert_eq!(crate::token_estimate::estimate_tokens(&"你".repeat(10)), 10);
+        // The cap still applies.
+        assert_eq!(budget_body_limit(10_000, 100), 100);
+    }
+
+    #[test]
+    fn truncate_body_preserves_unicode_boundaries() {
+        // Hard cut at the char limit when no boundary exists; char-safe slicing.
+        assert_eq!(truncate_body("abé🙂z", 4), ("abé🙂".into(), true, 4, 5));
+        // Bodies within the limit pass through untouched.
+        assert_eq!(truncate_body("abé", 4), ("abé".into(), false, 3, 3));
+        // Newline offsets are bytes; cuts must remain in Unicode character units.
+        let body = format!("{}é🙂\n{}", "a".repeat(10), "b".repeat(30));
+        assert_eq!(
+            truncate_body(&body, 20),
+            (format!("{}é🙂", "a".repeat(10)), true, 12, 43)
+        );
+    }
+
+    #[test]
+    fn truncate_body_prefers_paragraph_then_line_boundaries() {
+        // Blank line at char 50 within an 80-char limit (>= half=40): cut at the paragraph break.
+        let body = format!("{}{}{}", "a".repeat(50), "\n\n", "b".repeat(30));
+        let (cut, truncated, returned, full) = truncate_body(&body, 80);
+        assert!(truncated);
+        assert_eq!(full, 82);
+        assert_eq!(cut, "a".repeat(50));
+        assert_eq!(returned, 50);
+
+        // Single line break at char 25 within a 40-char limit (>= half=20): cut at the line end.
+        let body = format!("{}{}{}", "a".repeat(25), "\n", "b".repeat(20));
+        let (cut, truncated, returned, full) = truncate_body(&body, 40);
+        assert!(truncated);
+        assert_eq!(full, 46);
+        assert_eq!(cut, "a".repeat(25));
+        assert_eq!(returned, 25);
+
+        // Boundary below half the limit: hard cut at the limit, trailing whitespace trimmed.
+        let body = format!("{}{}{}", "a".repeat(10), "\n\n", "b".repeat(70));
+        let (cut, truncated, _returned, full) = truncate_body(&body, 80);
+        assert!(truncated);
+        assert_eq!(full, 82);
+        assert_eq!(cut.chars().count(), 80);
+
+        // No boundary at all: hard cut at the char limit.
+        let body = format!("{} {}", "a".repeat(30), "b".repeat(30));
+        let (cut, truncated, returned, full) = truncate_body(&body, 40);
+        assert!(truncated);
+        assert_eq!(full, 61);
+        assert_eq!(cut, format!("{} bbbbbbbbb", "a".repeat(30)));
+        assert_eq!(returned, 40);
     }
 
     #[test]

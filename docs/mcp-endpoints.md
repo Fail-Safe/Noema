@@ -58,6 +58,11 @@ that created them: reconnect when changing endpoint URLs.
 All endpoints share the cortex connection and background workers. Retrieval keeps
 its existing access counters, search-hit tracking, and read hints regardless of
 endpoint. Role selection does not make usage tracking a separate operation.
+`recall_context` reports per-trace token estimates (`returned_chars`, `full_chars`,
+`estimated_tokens`) and supports an optional `max_tokens` total response budget;
+`get_trace` supports an optional `max_chars` bounded body window with the same
+truncation metadata. `metrics_summary` and `noema metrics` report recall token
+volume locally.
 `get_instructions` includes a concise, role-aware directory of the other endpoints
 and explains when a different MCP connection is needed. It does not include the
 other tools' schemas or imply that the client can automatically switch endpoints.

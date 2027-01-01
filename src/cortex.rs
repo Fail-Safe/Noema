@@ -103,6 +103,8 @@ pub struct ConsolidationConfig {
     #[serde(default)]
     pub api_key_env: String,
     #[serde(default)]
+    pub model_context_tokens: Option<usize>,
+    #[serde(default)]
     pub watchdog_timeout: String,
     #[serde(default)]
     pub graduation: Option<GraduationConfig>,
@@ -690,6 +692,7 @@ pub struct OpMetricInput<'a> {
     pub result_count: Option<i64>,
     pub mode: Option<&'a str>,
     pub usage_recorded: Option<bool>,
+    pub estimated_tokens_returned: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -712,6 +715,7 @@ pub struct OpMetricsDay {
     pub search_traces: i64,
     pub create_trace: i64,
     pub find_similar: i64,
+    pub recall_context: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -725,6 +729,7 @@ pub struct OpMetricsReport {
     pub by_source: BTreeMap<String, usize>,
     pub daily: Vec<OpMetricsDay>,
     pub usage_open_rate: f64,
+    pub recall_tokens_returned: i64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1924,26 +1929,37 @@ impl Cortex {
         pending_key: Option<&str>,
         remote: Option<&Event>,
     ) -> Result<()> {
-        let f = &trace.frontmatter;
         let tx = self.connection.unchecked_transaction()?;
+        self.insert_trace_in_transaction(&tx, trace, emit, remote)?;
+        if let Some(pending_key) = pending_key {
+            Self::clear_pending_in_transaction(&tx, pending_key)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_trace_in_transaction(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        trace: &Trace,
+        emit: bool,
+        remote: Option<&Event>,
+    ) -> Result<()> {
+        let f = &trace.frontmatter;
         tx.execute(
             "INSERT INTO traces (id,title,type,tier,author,origin,cortex_id,created_at,updated_at,content_hash,source_locked,source_hash)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![f.id, f.title, f.trace_type, trace.effective_tier(), f.author, f.origin, self.id, f.created, f.updated, f.content_hash, i64::from(f.source_locked), nullable(&f.source_hash)],
         )?;
-        insert_tags(&tx, &f.id, &f.tags)?;
-        insert_lineage(&tx, &f.id, &f.derived_from)?;
-        insert_fts(&tx, &f.id, &f.title, &trace.body, &f.tags)?;
+        insert_tags(tx, &f.id, &f.tags)?;
+        insert_lineage(tx, &f.id, &f.derived_from)?;
+        insert_fts(tx, &f.id, &f.title, &trace.body, &f.tags)?;
         if emit {
-            self.emit_event(&tx, "create", &f.id, &f.created, trace_snapshot(trace))?;
+            self.emit_event(tx, "create", &f.id, &f.created, trace_snapshot(trace))?;
         }
         if let Some(remote) = remote {
-            self.store_remote_event_tx(&tx, remote)?;
+            self.store_remote_event_tx(tx, remote)?;
         }
-        if let Some(pending_key) = pending_key {
-            Self::clear_pending_in_transaction(&tx, pending_key)?;
-        }
-        tx.commit()?;
         Ok(())
     }
 
@@ -2397,8 +2413,8 @@ impl Cortex {
             .map(str::to_owned);
         let usage_recorded = input.usage_recorded.map(i64::from);
         self.connection.execute(
-            "INSERT INTO op_metrics(recorded_at,op,source,duration_ms,ok,result_count,mode,usage_recorded)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO op_metrics(recorded_at,op,source,duration_ms,ok,result_count,mode,usage_recorded,estimated_tokens_returned)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 recorded_at,
                 input.op,
@@ -2408,6 +2424,7 @@ impl Cortex {
                 input.result_count,
                 mode,
                 usage_recorded,
+                input.estimated_tokens_returned,
             ],
         )?;
         Ok(())
@@ -2467,7 +2484,7 @@ impl Cortex {
         };
 
         let mut statement = self.connection.prepare(
-            "SELECT op,source,duration_ms,ok,mode,usage_recorded,substr(recorded_at,1,10)
+            "SELECT op,source,duration_ms,ok,mode,usage_recorded,substr(recorded_at,1,10),estimated_tokens_returned
              FROM op_metrics WHERE recorded_at >= ?1 ORDER BY recorded_at",
         )?;
         let mut rows = statement.query(params![since_start])?;
@@ -2477,6 +2494,7 @@ impl Cortex {
         let mut daily: BTreeMap<String, OpMetricsDay> = BTreeMap::new();
         let mut get_trace_total = 0usize;
         let mut usage_opens = 0usize;
+        let mut recall_tokens_returned: i64 = 0;
 
         while let Some(row) = rows.next()? {
             let op: String = row.get(0)?;
@@ -2486,6 +2504,7 @@ impl Cortex {
             let mode: Option<String> = row.get(4)?;
             let usage_recorded: Option<i64> = row.get(5)?;
             let date: String = row.get(6)?;
+            let estimated_tokens: Option<i64> = row.get(7)?;
 
             report.total_ops += 1;
             if failed {
@@ -2528,12 +2547,17 @@ impl Cortex {
                 "search_traces" => day.search_traces += 1,
                 "create_trace" => day.create_trace += 1,
                 "find_similar" => day.find_similar += 1,
+                "recall_context" => {
+                    day.recall_context += 1;
+                    recall_tokens_returned += estimated_tokens.unwrap_or(0);
+                }
                 _ => {}
             }
         }
 
         report.by_source = by_source;
         report.daily = daily.into_values().collect();
+        report.recall_tokens_returned = recall_tokens_returned;
         report.usage_open_rate = if get_trace_total == 0 {
             0.0
         } else {
@@ -2681,6 +2705,71 @@ impl Cortex {
         rows.retain(|row| row.id != trace_id);
         rows.truncate(if limit == 0 { 10 } else { limit });
         Ok(rows)
+    }
+
+    /// Load stored vectors for a candidate batch in one local query.
+    /// Missing and stale vectors are omitted so callers can use a fallback.
+    pub(crate) fn candidate_vectors(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, String, Vec<f32>)>> {
+        let mut output = Vec::new();
+        if ids.is_empty() {
+            return Ok(output);
+        }
+        let has_embeddings = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trace_embeddings')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        if has_embeddings == 0 {
+            return Ok(output);
+        }
+        for batch in ids.chunks(900) {
+            let placeholders = std::iter::repeat_n("?", batch.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT te.trace_id,te.embedding_model,te.embedding,te.dim FROM trace_embeddings te
+                 JOIN traces t ON t.id=te.trace_id
+                 WHERE te.trace_id IN ({placeholders})
+                   AND t.trashed_at IS NULL
+                   AND te.source_hash=t.content_hash"
+            );
+            let mut statement = self.connection.prepare(&sql)?;
+            let rows = statement
+                .query_map(params_from_iter(batch.iter()), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        match row.get_ref(2)? {
+                            rusqlite::types::ValueRef::Blob(blob) => Some(blob.to_vec()),
+                            _ => None,
+                        },
+                        row.get::<_, i64>(3).ok(),
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, model, blob, dim) in rows {
+                let (Some(blob), Some(dim)) = (blob, dim) else {
+                    continue;
+                };
+                let Ok(mut vector) = embedding::decode(&blob) else {
+                    continue;
+                };
+                if model.is_empty()
+                    || vector.is_empty()
+                    || usize::try_from(dim).ok() != Some(vector.len())
+                    || vector.iter().all(|value| *value == 0.0)
+                    || !vector.iter().all(|value| value.is_finite())
+                {
+                    continue;
+                }
+                embedding::normalize(&mut vector);
+                output.push((id, model, vector));
+            }
+        }
+        Ok(output)
     }
 
     fn source_vector(&self, trace_id: &str, model: &str) -> Result<Vec<f32>> {
@@ -2895,11 +2984,15 @@ impl Cortex {
         let mut trace = Trace::new(spec.title, "observation", spec.author, spec.tags, spec.body);
         trace.frontmatter.tier = "mid".into();
         trace.frontmatter.derived_from = spec.source_ids.clone();
-        self.add(&mut trace)?;
-
+        trace.validate()?;
+        if trace.frontmatter.origin.is_empty() {
+            trace.frontmatter.origin = self.name.clone();
+        }
+        trace.frontmatter.content_hash = trace::content_hash(&trace.body);
+        let id = trace.frontmatter.id.clone();
         let mut data = serde_json::Map::new();
         data.insert("source_ids".into(), json!(spec.source_ids));
-        data.insert("distilled_id".into(), json!(trace.frontmatter.id));
+        data.insert("distilled_id".into(), json!(id));
         if !spec.model_name.is_empty() {
             data.insert("model_name".into(), json!(spec.model_name));
         }
@@ -2912,16 +3005,43 @@ impl Cortex {
                 json!(spec.cohesion_confidence),
             );
         }
-        let tx = self.connection.unchecked_transaction()?;
-        self.emit_event(
-            &tx,
-            "consolidate",
-            &trace.frontmatter.id,
-            &trace::now_rfc3339(),
-            serde_json::Value::Object(data),
-        )?;
-        tx.commit()?;
-        Ok(trace.frontmatter.id)
+        if let Some((content_hash, state)) = self.trace_id_collision(&id)? {
+            if content_hash != trace.frontmatter.content_hash {
+                return Err(TraceIdExists { id, state }.into());
+            }
+            let tx = self.connection.unchecked_transaction()?;
+            self.emit_event(
+                &tx,
+                "consolidate",
+                &id,
+                &trace::now_rfc3339(),
+                serde_json::Value::Object(data),
+            )?;
+            tx.commit()?;
+            return Ok(id);
+        }
+        trace.frontmatter.updated = trace::now_rfc3339();
+        let path = self.trace_file(&id, false);
+        let write = |pending_key: &str| -> Result<()> {
+            let tx = self.connection.unchecked_transaction()?;
+            self.insert_trace_in_transaction(&tx, &trace, true, None)?;
+            self.emit_event(
+                &tx,
+                "consolidate",
+                &id,
+                &trace::now_rfc3339(),
+                serde_json::Value::Object(data),
+            )?;
+            Self::clear_pending_in_transaction(&tx, pending_key)?;
+            tx.commit()?;
+            Ok(())
+        };
+        if path.exists() {
+            self.replace_trace_transactionally(&path, &trace, write)?;
+        } else {
+            self.create_trace_transactionally(&path, &trace, write)?;
+        }
+        Ok(id)
     }
 
     pub fn graduation_candidates(
@@ -6543,6 +6663,7 @@ mod tests {
                 result_count: Some(2),
                 mode: Some(mode),
                 usage_recorded: None,
+                estimated_tokens_returned: None,
             })
             .unwrap();
         }
@@ -6590,6 +6711,7 @@ mod tests {
             result_count: Some(3),
             mode: Some("hybrid"),
             usage_recorded: None,
+            estimated_tokens_returned: None,
         })
         .unwrap();
         cx.record_op_metric(&OpMetricInput {
@@ -6600,6 +6722,7 @@ mod tests {
             result_count: Some(1),
             mode: None,
             usage_recorded: Some(true),
+            estimated_tokens_returned: None,
         })
         .unwrap();
         cx.record_op_metric(&OpMetricInput {
@@ -6610,6 +6733,7 @@ mod tests {
             result_count: Some(1),
             mode: None,
             usage_recorded: Some(false),
+            estimated_tokens_returned: None,
         })
         .unwrap();
         cx.record_op_metric(&OpMetricInput {
@@ -6620,14 +6744,35 @@ mod tests {
             result_count: None,
             mode: None,
             usage_recorded: None,
+            estimated_tokens_returned: None,
+        })
+        .unwrap();
+        cx.record_op_metric(&OpMetricInput {
+            op: "recall_context",
+            source: "mcp",
+            duration_ms: 6,
+            ok: true,
+            result_count: Some(2),
+            mode: Some("default"),
+            usage_recorded: None,
+            estimated_tokens_returned: Some(120),
         })
         .unwrap();
 
         let report = cx.op_metrics_report(Duration::hours(24)).unwrap();
-        assert_eq!(report.total_ops, 4);
+        assert_eq!(report.total_ops, 5);
         assert_eq!(report.total_errors, 1);
         assert!((report.usage_open_rate - 0.5).abs() < f64::EPSILON);
-        assert_eq!(report.by_source.get("mcp"), Some(&3));
+        assert_eq!(report.recall_tokens_returned, 120);
+        assert_eq!(
+            report
+                .daily
+                .iter()
+                .map(|day| day.recall_context)
+                .sum::<i64>(),
+            1
+        );
+        assert_eq!(report.by_source.get("mcp"), Some(&4));
         assert_eq!(report.by_source.get("cli"), Some(&1));
         let search = report
             .by_op
@@ -6637,7 +6782,7 @@ mod tests {
         assert_eq!(search.count, 1);
         assert_eq!(search.modes.get("hybrid"), Some(&1));
         assert!(!report.daily.is_empty());
-        assert_eq!(report.daily.iter().map(|day| day.ops).sum::<i64>(), 4);
+        assert_eq!(report.daily.iter().map(|day| day.ops).sum::<i64>(), 5);
 
         cx.connection
             .execute(
@@ -6648,7 +6793,7 @@ mod tests {
         assert_eq!(
             cx.prune_op_metrics(Duration::days(OP_METRICS_DEFAULT_RETENTION_DAYS))
                 .unwrap(),
-            4
+            5
         );
         let empty = cx.op_metrics_report(Duration::hours(24)).unwrap();
         assert_eq!(empty.total_ops, 0);
@@ -6800,6 +6945,120 @@ mod tests {
             .llm_candidates(Duration::hours(24).to_std().unwrap())
             .unwrap();
         assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn distilled_trace_same_hash_collision_preserves_existing_trace() {
+        let (_temp, cx) = cortex();
+        let mut first = Trace::new("source one", "note", "", vec![], "first body");
+        let mut second = Trace::new("source two", "note", "", vec![], "second body");
+        cx.add(&mut first).unwrap();
+        cx.add(&mut second).unwrap();
+
+        let distilled = Trace::new("Distilled", "observation", "", vec![], "Combined body");
+        let id = distilled.frontmatter.id.clone();
+        let mut existing = Trace::new(
+            "Distilled",
+            "note",
+            "original-author",
+            vec!["original".into()],
+            "Combined body",
+        );
+        existing.frontmatter.id = id.clone();
+        cx.add(&mut existing).unwrap();
+        let source_ids = vec![first.frontmatter.id.clone(), second.frontmatter.id.clone()];
+        let result = cx
+            .create_distilled_trace(DistilledTraceSpec {
+                title: "Distilled".into(),
+                body: "Combined body".into(),
+                source_ids: source_ids.clone(),
+                ..DistilledTraceSpec::default()
+            })
+            .unwrap();
+        assert_eq!(result, id);
+
+        let row = cx.get(&id).unwrap();
+        assert_eq!(row.trace_type, "note");
+        assert_eq!(row.author, "original-author");
+        assert_eq!(row.tags, vec!["original"]);
+        assert_eq!(row.tier, "short");
+        assert!(row.derived_from.is_empty());
+        assert_eq!(
+            cx.history(&id)
+                .unwrap()
+                .iter()
+                .map(|event| event.action.as_str())
+                .collect::<Vec<_>>(),
+            vec!["create", "consolidate"]
+        );
+
+        let error = cx
+            .create_distilled_trace(DistilledTraceSpec {
+                title: "Distilled".into(),
+                body: "Different body".into(),
+                source_ids,
+                ..DistilledTraceSpec::default()
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("already exists"));
+        let row = cx.get(&id).unwrap();
+        assert_eq!(row.trace_type, "note");
+        assert_eq!(row.author, "original-author");
+        assert_eq!(row.tags, vec!["original"]);
+        assert!(row.derived_from.is_empty());
+    }
+
+    #[test]
+    fn distilled_trace_event_failure_rolls_back_trace_and_lineage() {
+        let (_temp, cx) = cortex();
+        let mut first = Trace::new("source one", "note", "", vec![], "first body");
+        let mut second = Trace::new("source two", "note", "", vec![], "second body");
+        cx.add(&mut first).unwrap();
+        cx.add(&mut second).unwrap();
+        let source_ids = vec![first.frontmatter.id.clone(), second.frontmatter.id.clone()];
+        cx.connection
+            .execute(
+                "CREATE TRIGGER fail_consolidate_event
+                 BEFORE INSERT ON events
+                 WHEN NEW.action='consolidate'
+                 BEGIN SELECT RAISE(ABORT, 'fixture event failure'); END",
+                [],
+            )
+            .unwrap();
+        let result = cx.create_distilled_trace(DistilledTraceSpec {
+            title: "Distilled".into(),
+            body: "Combined body".into(),
+            tags: vec!["memory".into()],
+            source_ids,
+            ..DistilledTraceSpec::default()
+        });
+        assert!(result.is_err());
+        assert!(
+            cx.connection
+                .query_row("SELECT COUNT(*) FROM traces", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+                == 2
+        );
+        assert!(
+            cx.connection
+                .query_row("SELECT COUNT(*) FROM trace_lineage", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+                == 0
+        );
+        assert!(
+            cx.connection
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE action='consolidate'",
+                    [],
+                    |row| { row.get::<_, i64>(0) }
+                )
+                .unwrap()
+                == 0
+        );
     }
 
     #[test]
@@ -8386,6 +8645,106 @@ mod tests {
                 .map(|item| item.row.id.as_str())
                 .collect::<Vec<_>>(),
             ["a", "c"]
+        );
+    }
+
+    #[test]
+    fn candidate_vectors_skip_stale_malformed_and_zero_vectors() {
+        let (_temp, cx) = cortex();
+        let mut fresh = Trace::new("Fresh", "fact", "", vec![], "fresh body");
+        cx.add(&mut fresh).unwrap();
+        let fresh_id = fresh.frontmatter.id.clone();
+        let fresh_hash = trace::content_hash(&fresh.body);
+        let insert = |id: &str, hash: &str, blob: Vec<u8>, dim: i64| {
+            cx.connection
+                .execute(
+                    "INSERT INTO trace_embeddings(trace_id,embedding_model,dim,embedding,source_hash,updated_at)
+                     VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![id, "fixture-model", dim, blob, hash, trace::now_rfc3339()],
+                )
+                .unwrap();
+        };
+        insert(&fresh_id, &fresh_hash, embedding::encode(&[3.0, 4.0]), 2);
+
+        let mut stale = Trace::new("Stale", "fact", "", vec![], "stale body");
+        cx.add(&mut stale).unwrap();
+        let stale_id = stale.frontmatter.id.clone();
+        insert(&stale_id, "old-hash", embedding::encode(&[1.0, 0.0]), 2);
+
+        let mut malformed = Trace::new("Malformed", "fact", "", vec![], "malformed body");
+        cx.add(&mut malformed).unwrap();
+        let malformed_id = malformed.frontmatter.id.clone();
+        let malformed_hash = trace::content_hash(&malformed.body);
+        insert(&malformed_id, &malformed_hash, vec![1, 2, 3], 2);
+
+        let mut zero = Trace::new("Zero", "fact", "", vec![], "zero body");
+        cx.add(&mut zero).unwrap();
+        let zero_id = zero.frontmatter.id.clone();
+        let zero_hash = trace::content_hash(&zero.body);
+        insert(&zero_id, &zero_hash, embedding::encode(&[0.0, 0.0]), 2);
+
+        let mut non_finite = Trace::new("Non finite", "fact", "", vec![], "non-finite body");
+        cx.add(&mut non_finite).unwrap();
+        let non_finite_id = non_finite.frontmatter.id.clone();
+        let non_finite_hash = trace::content_hash(&non_finite.body);
+        insert(
+            &non_finite_id,
+            &non_finite_hash,
+            embedding::encode(&[f32::NAN, 1.0]),
+            2,
+        );
+
+        let mut wrong_dim = Trace::new("Wrong dimension", "fact", "", vec![], "dimension body");
+        cx.add(&mut wrong_dim).unwrap();
+        let wrong_dim_id = wrong_dim.frontmatter.id.clone();
+        let wrong_dim_hash = trace::content_hash(&wrong_dim.body);
+        insert(
+            &wrong_dim_id,
+            &wrong_dim_hash,
+            embedding::encode(&[1.0, 0.0]),
+            3,
+        );
+
+        let mut empty_model = Trace::new("Empty model", "fact", "", vec![], "empty model body");
+        cx.add(&mut empty_model).unwrap();
+        let empty_model_id = empty_model.frontmatter.id.clone();
+        let empty_model_hash = trace::content_hash(&empty_model.body);
+        cx.connection
+            .execute(
+                "INSERT INTO trace_embeddings(trace_id,embedding_model,dim,embedding,source_hash,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![empty_model_id, "", 2, embedding::encode(&[1.0, 0.0]), empty_model_hash, trace::now_rfc3339()],
+            )
+            .unwrap();
+
+        let vectors = cx
+            .candidate_vectors(&[
+                fresh_id.clone(),
+                stale_id,
+                malformed_id,
+                zero_id,
+                non_finite_id,
+                wrong_dim_id,
+                empty_model_id,
+            ])
+            .unwrap();
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].0, fresh_id);
+        assert_eq!(vectors[0].1, "fixture-model");
+        assert!((vectors[0].2[0] - 0.6).abs() < f32::EPSILON);
+        assert!((vectors[0].2[1] - 0.8).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn candidate_vectors_without_embedding_table_returns_empty() {
+        let (_temp, cx) = cortex();
+        cx.connection
+            .execute("DROP TABLE trace_embeddings", [])
+            .unwrap();
+        assert!(
+            cx.candidate_vectors(&["missing".into()])
+                .unwrap()
+                .is_empty()
         );
     }
 

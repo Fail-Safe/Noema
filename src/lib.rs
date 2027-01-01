@@ -21,6 +21,7 @@ pub mod storage;
 pub mod tag;
 pub mod tag_review;
 pub mod tlsutil;
+pub mod token_estimate;
 pub mod trace;
 pub mod tui;
 pub mod watch;

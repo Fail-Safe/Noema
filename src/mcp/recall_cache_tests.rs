@@ -7,6 +7,7 @@ fn preferences_only(max_body_chars: usize) -> RecallContextParams {
         known_preferences_revision: None,
         limit_per_query: None,
         max_body_chars: Some(max_body_chars),
+        max_tokens: None,
         all: false,
         mode: "lexical".into(),
         record_usage: false,
@@ -256,4 +257,181 @@ async fn preference_cache_ab_benchmark() {
             "profiles": profiles,
         })
     );
+}
+
+#[tokio::test]
+async fn recall_token_budget_caps_response_and_reports_omitted_tokens() {
+    let temp = tempfile::tempdir().unwrap();
+    Cortex::create("test", temp.path()).unwrap();
+    let root = temp.path().join("test");
+    let server = NoemaServer::new("test", &root, false).unwrap();
+    // A preference whose body is far larger than any plausible token budget.
+    let body = "Evidence policy. ".repeat(400);
+    let mut trace = Trace::new(
+        "Long preference",
+        "preference",
+        "test",
+        vec!["user-preference".into()],
+        &body,
+    );
+    let mut second = Trace::new(
+        "Second preference",
+        "preference",
+        "test",
+        vec!["user-preference".into()],
+        &body,
+    );
+    let mut fact = Trace::new(
+        "Deployment color",
+        "fact",
+        "test",
+        vec![],
+        "The deployment color is ULTRAVIOLET and the rollout plan is documented here.",
+    );
+    {
+        let cx = server.open().await.unwrap();
+        cx.add(&mut trace).unwrap();
+        cx.add(&mut second).unwrap();
+        cx.add(&mut fact).unwrap();
+    }
+
+    // No budget: everything returns in full (bodies fit under the char limit).
+    let full = server
+        .recall_context(Parameters(RecallContextParams {
+            queries: vec!["deployment color".into()],
+            include_preferences: Some(true),
+            known_preferences_revision: None,
+            limit_per_query: None,
+            max_body_chars: Some(12000),
+            max_tokens: None,
+            all: false,
+            mode: "lexical".into(),
+            record_usage: false,
+        }))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(full.preferences.len(), 2);
+    assert_eq!(full.estimated_tokens_omitted, 0);
+    assert!(full.estimated_tokens_returned > 0);
+    assert!(!full.preferences[0].body_truncated);
+
+    // A tight budget: preferences are served first, later traces shrink or empty.
+    let budgeted = server
+        .recall_context(Parameters(RecallContextParams {
+            queries: vec!["deployment color".into()],
+            include_preferences: Some(true),
+            known_preferences_revision: None,
+            limit_per_query: None,
+            max_body_chars: Some(4000),
+            max_tokens: Some(20),
+            all: false,
+            mode: "lexical".into(),
+            record_usage: false,
+        }))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(budgeted.preferences.len(), 2);
+    assert!(budgeted.preferences[0].body_truncated);
+    assert!(budgeted.preferences[0].returned_chars <= budgeted.preferences[0].full_chars);
+    // The returned bodies stay within the budget: the per-trace allowance is
+    // derived from the estimator itself, so the total never exceeds it.
+    let returned_total: usize = budgeted
+        .preferences
+        .iter()
+        .chain(budgeted.results.iter().flat_map(|r| r.matches.iter()))
+        .map(|t| t.estimated_tokens)
+        .sum();
+    assert!(returned_total <= 20);
+    assert!(budgeted.estimated_tokens_omitted > 0);
+
+    // An out-of-range budget is rejected.
+    let err = server
+        .recall_context(Parameters(RecallContextParams {
+            queries: Vec::new(),
+            include_preferences: Some(true),
+            known_preferences_revision: None,
+            limit_per_query: None,
+            max_body_chars: None,
+            max_tokens: Some(0),
+            all: false,
+            mode: "lexical".into(),
+            record_usage: false,
+        }))
+        .await;
+    assert!(err.is_err());
+}
+
+#[tokio::test]
+async fn recall_token_budget_never_exceeds_with_cjk_bodies() {
+    let temp = tempfile::tempdir().unwrap();
+    Cortex::create("test", temp.path()).unwrap();
+    let root = temp.path().join("test");
+    let server = NoemaServer::new("test", &root, false).unwrap();
+    // CJK bodies: the estimator charges one token per CJK character, so a
+    // flat chars-per-token allowance would overshoot the budget.
+    let body = "你好世界".repeat(1000);
+    let mut trace = Trace::new(
+        "CJK preference",
+        "preference",
+        "test",
+        vec!["user-preference".into()],
+        &body,
+    );
+    let mut second = Trace::new(
+        "Second CJK preference",
+        "preference",
+        "test",
+        vec!["user-preference".into()],
+        &body,
+    );
+    {
+        let cx = server.open().await.unwrap();
+        cx.add(&mut trace).unwrap();
+        cx.add(&mut second).unwrap();
+    }
+
+    for budget in [1usize, 20, 200, 2000, 200_000] {
+        let out = server
+            .recall_context(Parameters(RecallContextParams {
+                queries: Vec::new(),
+                include_preferences: Some(true),
+                known_preferences_revision: None,
+                limit_per_query: None,
+                max_body_chars: Some(4000),
+                max_tokens: Some(budget),
+                all: false,
+                mode: "lexical".into(),
+                record_usage: false,
+            }))
+            .await
+            .unwrap()
+            .0;
+        let returned_total: usize = out.preferences.iter().map(|t| t.estimated_tokens).sum();
+        assert_eq!(out.estimated_tokens_returned, returned_total);
+        assert!(
+            returned_total <= budget,
+            "budget {budget} exceeded: returned {returned_total}"
+        );
+    }
+
+    // With a budget large enough for both full bodies, nothing is cut.
+    let full = server
+        .recall_context(Parameters(RecallContextParams {
+            queries: Vec::new(),
+            include_preferences: Some(true),
+            known_preferences_revision: None,
+            limit_per_query: None,
+            max_body_chars: Some(4000),
+            max_tokens: Some(16_000),
+            all: false,
+            mode: "lexical".into(),
+            record_usage: false,
+        }))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(full.estimated_tokens_returned, 8000);
+    assert!(full.preferences.iter().all(|t| !t.body_truncated));
 }

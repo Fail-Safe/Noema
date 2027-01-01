@@ -388,6 +388,7 @@ async fn evaluate_batched(
                 "fallback"
             }),
             usage_recorded: None,
+            estimated_tokens_returned: None,
         });
         eprintln!(
             "local decision batch: candidates={} estimated_input_bound={} outcome={}",
@@ -619,6 +620,9 @@ async fn filter_candidates(
     rows: Vec<Row>,
     rescue: Vec<Row>,
 ) -> Result<Vec<Row>> {
+    if !decision_filtering_enabled() {
+        return Ok(rows);
+    }
     let config = Config::load()?.decision.unwrap_or_default();
     let Some(client) = config.client()? else {
         return Ok(rows);
@@ -689,6 +693,7 @@ async fn evaluate_candidates(
         result_count: None,
         mode: Some(&mode),
         usage_recorded: None,
+        estimated_tokens_returned: None,
     });
     match result {
         Ok(Some(evaluation)) => {
@@ -769,7 +774,19 @@ fn apply_evaluation(rows: Vec<Row>, evaluation: &Evaluation) -> Vec<Row> {
         .collect()
 }
 
+/// Decision evaluation calls an external model, so it is non-deterministic and
+/// must not leak into retrieval unit tests. Filtering is skipped in test builds;
+/// the decision layer has hermetic tests against a mock server, integration tests
+/// run against isolated configs, and production builds always filter.
+#[inline]
+fn decision_filtering_enabled() -> bool {
+    !cfg!(test)
+}
+
 pub fn filter_sync(cx: &Cortex, query: &str, rows: Vec<Row>, rescue: Vec<Row>) -> Result<Vec<Row>> {
+    if !decision_filtering_enabled() {
+        return Ok(rows);
+    }
     let cfg = Config::load()?.decision.unwrap_or_default();
     if cfg.client()?.is_none() {
         return Ok(rows);

@@ -3,6 +3,7 @@
 /dist/
 /target/
 /rust/target/
+/target-linux-x86_64/
 /noema-*-plugin.tar.gz
 
 # SQLite databases

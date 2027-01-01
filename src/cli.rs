@@ -1566,6 +1566,7 @@ async fn consolidate(selected: Option<&str>, args: ConsolidateArgs) -> Result<()
                 window,
                 ..HeuristicConfig::default()
             },
+            model_context_tokens: config.model_context_tokens,
         },
         &cancellation,
     )
@@ -2795,16 +2796,18 @@ fn record_cli_op(
         result_count,
         mode,
         usage_recorded,
+        estimated_tokens_returned: None,
     });
 }
 
 fn print_op_metrics_text(since: &str, report: &serde_json::Value) {
     println!("Local op metrics — last {since}");
     println!(
-        "  total ops: {}  errors: {}  usage-open rate: {:.0}%  retention: {}d",
+        "  total ops: {}  errors: {}  usage-open rate: {:.0}%  recall tokens: {}  retention: {}d",
         report["total_ops"],
         report["total_errors"],
         report["usage_open_rate"].as_f64().unwrap_or(0.0) * 100.0,
+        report["recall_tokens_returned"].as_i64().unwrap_or(0),
         report["retention_days"]
     );
     let by_op = report["by_op"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -2895,9 +2898,15 @@ fn print_op_metrics_text(since: &str, report: &serde_json::Value) {
             "Similar",
             daily.iter().filter_map(|day| day["find_similar"].as_i64()),
         );
+        let recall_width = numeric_column_width(
+            "Recall",
+            daily
+                .iter()
+                .filter_map(|day| day["recall_context"].as_i64()),
+        );
         println!("\nDaily volume");
         println!(
-            "  {date:<date_width$}  {ops:>ops_width$}  {errors:>errors_width$}  {gets:>gets_width$}  {usage:>usage_width$}  {search:>search_width$}  {create:>create_width$}  {similar:>similar_width$}",
+            "  {date:<date_width$}  {ops:>ops_width$}  {errors:>errors_width$}  {gets:>gets_width$}  {usage:>usage_width$}  {search:>search_width$}  {create:>create_width$}  {similar:>similar_width$}  {recall:>recall_width$}",
             date = "Date",
             ops = "Ops",
             errors = "Errors",
@@ -2906,10 +2915,11 @@ fn print_op_metrics_text(since: &str, report: &serde_json::Value) {
             search = "Search",
             create = "Create",
             similar = "Similar",
+            recall = "Recall",
         );
         for day in daily {
             println!(
-                "  {date:<date_width$}  {ops:>ops_width$}  {errors:>errors_width$}  {gets:>gets_width$}  {usage:>usage_width$}  {search:>search_width$}  {create:>create_width$}  {similar:>similar_width$}",
+                "  {date:<date_width$}  {ops:>ops_width$}  {errors:>errors_width$}  {gets:>gets_width$}  {usage:>usage_width$}  {search:>search_width$}  {create:>create_width$}  {similar:>similar_width$}  {recall:>recall_width$}",
                 date = day["date"].as_str().unwrap_or(""),
                 ops = day["ops"].as_i64().unwrap_or(0),
                 errors = day["errors"].as_i64().unwrap_or(0),
@@ -2918,6 +2928,7 @@ fn print_op_metrics_text(since: &str, report: &serde_json::Value) {
                 search = day["search_traces"].as_i64().unwrap_or(0),
                 create = day["create_trace"].as_i64().unwrap_or(0),
                 similar = day["find_similar"].as_i64().unwrap_or(0),
+                recall = day["recall_context"].as_i64().unwrap_or(0),
             );
         }
     }

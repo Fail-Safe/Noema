@@ -288,6 +288,7 @@ impl CadenceScheduler {
                     max_retries: 1,
                     dry_run: false,
                     heuristic: heuristic.clone(),
+                    model_context_tokens: config.model_context_tokens,
                 }),
             heuristic,
             graduation: graduation

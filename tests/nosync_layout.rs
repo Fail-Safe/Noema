@@ -16,6 +16,9 @@ use noema::{
 fn cli(config: &Path, args: &[&str]) {
     let output = Command::new(env!("CARGO_BIN_EXE_noema"))
         .env("XDG_CONFIG_HOME", config)
+        // Isolate cortex selection: a developer's NOEMA_CORTEX override would
+        // otherwise leak in and name a cortex absent from the temp config.
+        .env_remove("NOEMA_CORTEX")
         .args(args)
         .output()
         .unwrap();
@@ -266,6 +269,7 @@ fn killed_storage_migrations_resume_in_both_directions() {
             let marker = temp.path().join("paused");
             let mut child = Command::new(env!("CARGO_BIN_EXE_noema"))
                 .env("XDG_CONFIG_HOME", &config)
+                .env_remove("NOEMA_CORTEX")
                 .env("NOEMA_TEST_STORAGE_PHASE", phase)
                 .env("NOEMA_TEST_STORAGE_PAUSE", &marker)
                 .args([
@@ -395,6 +399,7 @@ fn interrupted_mutation_recovers_from_nosync_database() {
     let marker = temp.path().join("mutation-complete");
     let mut child = Command::new(env!("CARGO_BIN_EXE_noema"))
         .env("XDG_CONFIG_HOME", &config)
+        .env_remove("NOEMA_CORTEX")
         .env("NOEMA_DURABILITY", "strong")
         .env("NOEMA_RUST_TEST_PAUSE_AFTER_FILESYSTEM_MUTATION", &marker)
         .args(["append", &id, "--content", "interrupted change"])
